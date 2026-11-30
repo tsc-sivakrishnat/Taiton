@@ -334,7 +334,7 @@ class ContentController {
           else if (cleanType === 'sc' || cleanType === 'subcategory' || cleanType === 'subcategories') catTypeParam = 'sc';
           else if (cleanType === 's2c' || cleanType === 'subsubcategory' || cleanType === 'subsubcategories') catTypeParam = 's2c';
         }
-        let sql = `SELECT c.id, c.sort_order, c.org_code, c.type, c.parent_id, c.category, c.description, c.img, c.banner_img, c.catalog_id, c.status, c.view, c.created_at, c.updated_at, p.category AS parent_category_name, p.parent_id AS parent_parent_id FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(c.status) != 'deleted'`;
+        let sql = `SELECT c.id, c.sort_order, c.org_code, c.type, c.parent_id, c.category, c.description, c.img, c.banner_img, c.catalog_id, c.url_slug, c.status, c.view, c.created_at, c.updated_at, p.category AS parent_category_name, p.parent_id AS parent_parent_id FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(c.status) != 'deleted'`;
         const params = [];
 
         if (orgCode) {
@@ -342,7 +342,11 @@ class ContentController {
           params.push(orgCode);
         }
 
-        if (catTypeParam === 'cat' || catTypeParam === 'category') {
+        const parentIdParam = req.query.parent_id !== undefined && req.query.parent_id !== '' ? Number(req.query.parent_id) : null;
+        if (parentIdParam !== null && !isNaN(parentIdParam)) {
+          sql += ` AND c.parent_id = ?`;
+          params.push(parentIdParam);
+        } else if (catTypeParam === 'cat' || catTypeParam === 'category') {
           sql += ` AND (LOWER(c.type) = 'cat' OR LOWER(c.type) = 'category' OR c.parent_id = 0 OR c.parent_id IS NULL)`;
         } else if (catTypeParam === 'sc' || catTypeParam === 'sub category' || catTypeParam === 'subcategory' || catTypeParam === 'sub_category') {
           sql += ` AND (LOWER(c.type) = 'sc' OR LOWER(c.type) = 'sub category' OR (c.parent_id != 0 AND (p.parent_id = 0 OR p.parent_id IS NULL)))`;
@@ -351,8 +355,12 @@ class ContentController {
         }
 
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          sql += ` AND LOWER(c.status) = ?`;
-          params.push(statusParam);
+          if (statusParam === 'active') {
+            sql += ` AND (LOWER(c.status) = 'active' OR LOWER(c.status) = 'live')`;
+          } else {
+            sql += ` AND LOWER(c.status) = ?`;
+            params.push(statusParam);
+          }
         }
         if (q) {
           sql += ` AND (LOWER(c.category) LIKE ? OR LOWER(p.category) LIKE ?)`;
@@ -369,7 +377,10 @@ class ContentController {
           countParams.push(orgCode);
         }
 
-        if (catTypeParam === 'cat' || catTypeParam === 'category') {
+        if (parentIdParam !== null && !isNaN(parentIdParam)) {
+          countSql += ` AND c.parent_id = ?`;
+          countParams.push(parentIdParam);
+        } else if (catTypeParam === 'cat' || catTypeParam === 'category') {
           countSql += ` AND (LOWER(c.type) = 'cat' OR LOWER(c.type) = 'category' OR c.parent_id = 0 OR c.parent_id IS NULL)`;
         } else if (catTypeParam === 'sc' || catTypeParam === 'sub category' || catTypeParam === 'subcategory' || catTypeParam === 'sub_category') {
           countSql += ` AND (LOWER(c.type) = 'sc' OR LOWER(c.type) = 'sub category' OR (c.parent_id != 0 AND (p.parent_id = 0 OR p.parent_id IS NULL)))`;
@@ -426,6 +437,7 @@ class ContentController {
               img: r.img,
               banner_img: r.banner_img || null,
               catalog_id: r.catalog_id || null,
+              url_slug: r.url_slug || '',
               sort_order: r.sort_order || r.id,
               view: r.view || 'view'
             },
@@ -447,8 +459,12 @@ class ContentController {
           params.push(orgCode);
         }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          sql += ` AND LOWER(c.status) = ?`;
-          params.push(statusParam);
+          if (statusParam === 'active') {
+            sql += ` AND (LOWER(c.status) = 'active' OR LOWER(c.status) = 'live')`;
+          } else {
+            sql += ` AND LOWER(c.status) = ?`;
+            params.push(statusParam);
+          }
         }
         if (q) {
           sql += ` AND (LOWER(c.category) LIKE ? OR LOWER(p.category) LIKE ?)`;
@@ -484,15 +500,24 @@ class ContentController {
       }
 
       if (type === 'product') {
-        let sql = `SELECT p.id, p.sort_order, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.status, p.created_at, p.updated_at, info.desc, info.features, info.specs, info.pdt_imgs, info.variants, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE LOWER(p.status) != 'deleted'`;
+        let sql = `SELECT p.id, p.sort_order, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, p.created_at, p.updated_at, info.desc, info.features, info.specs, info.pdt_imgs, info.variants, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE LOWER(p.status) != 'deleted'`;
         const params = [];
         if (orgCode) {
           sql += ` AND LOWER(p.org_code) = LOWER(?)`;
           params.push(orgCode);
         }
+        const parentIdParam = (req.query.parent_id !== undefined && req.query.parent_id !== '') ? Number(req.query.parent_id) : ((req.query.cat_id !== undefined && req.query.cat_id !== '') ? Number(req.query.cat_id) : null);
+        if (parentIdParam !== null && !isNaN(parentIdParam)) {
+          sql += ` AND p.parent_id = ?`;
+          params.push(parentIdParam);
+        }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          sql += ` AND LOWER(p.status) = ?`;
-          params.push(statusParam);
+          if (statusParam === 'active') {
+            sql += ` AND (LOWER(p.status) = 'active' OR LOWER(p.status) = 'live')`;
+          } else {
+            sql += ` AND LOWER(p.status) = ?`;
+            params.push(statusParam);
+          }
         }
         if (q) {
           sql += ` AND (LOWER(p.product) LIKE ? OR LOWER(p.pdt_code) LIKE ?)`;
@@ -507,9 +532,17 @@ class ContentController {
           countSql += ` AND LOWER(p.org_code) = LOWER(?)`;
           countParams.push(orgCode);
         }
+        if (parentIdParam !== null && !isNaN(parentIdParam)) {
+          countSql += ` AND p.parent_id = ?`;
+          countParams.push(parentIdParam);
+        }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          countSql += ` AND LOWER(p.status) = ?`;
-          countParams.push(statusParam);
+          if (statusParam === 'active') {
+            countSql += ` AND (LOWER(p.status) = 'active' OR LOWER(p.status) = 'live')`;
+          } else {
+            countSql += ` AND LOWER(p.status) = ?`;
+            countParams.push(statusParam);
+          }
         }
         if (q) {
           countSql += ` AND (LOWER(p.product) LIKE ? OR LOWER(p.pdt_code) LIKE ?)`;
@@ -544,6 +577,7 @@ class ContentController {
             default_colour: r.default_colour || '',
             colours: safeJsonParse(r.colours, []),
             kits: safeJsonParse(r.kits, []),
+            url_slug: r.url_slug || '',
             view: 'view'
           },
           createdBy: currentUser || 'Organization Admin',
@@ -556,15 +590,24 @@ class ContentController {
       }
 
       if (type === 'variant') {
-        let sql = `SELECT v.id, v.sort_order, v.org_code, v.pdt_id, v.var_code, v.name, v.colour, v.price, v.discount, v.discount_type, v.sku, v.primary_img, v.imgs, v.status, v.created_at, v.updated_at FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(v.status) != 'deleted'`;
+        let sql = `SELECT v.id, v.sort_order, v.org_code, v.pdt_id, v.var_code, v.name, v.colour, v.price, v.discount, v.discount_type, v.sku, v.primary_img, v.imgs, v.url_slug, v.status, v.created_at, v.updated_at FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(v.status) != 'deleted'`;
         const params = [];
         if (orgCode) {
           sql += ` AND (LOWER(v.org_code) = LOWER(?) OR (v.org_code IS NULL AND LOWER(p.org_code) = LOWER(?)))`;
           params.push(orgCode, orgCode);
         }
+        const pdtIdParam = (req.query.pdt_id !== undefined && req.query.pdt_id !== '') ? Number(req.query.pdt_id) : ((req.query.product_id !== undefined && req.query.product_id !== '') ? Number(req.query.product_id) : null);
+        if (pdtIdParam !== null && !isNaN(pdtIdParam)) {
+          sql += ` AND v.pdt_id = ?`;
+          params.push(pdtIdParam);
+        }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          sql += ` AND LOWER(v.status) = ?`;
-          params.push(statusParam);
+          if (statusParam === 'active') {
+            sql += ` AND (LOWER(v.status) = 'active' OR LOWER(v.status) = 'live')`;
+          } else {
+            sql += ` AND LOWER(v.status) = ?`;
+            params.push(statusParam);
+          }
         }
         if (q) {
           sql += ` AND (LOWER(v.name) LIKE ? OR LOWER(v.sku) LIKE ? OR LOWER(v.var_code) LIKE ?)`;
@@ -579,9 +622,17 @@ class ContentController {
           countSql += ` AND (LOWER(v.org_code) = LOWER(?) OR (v.org_code IS NULL AND LOWER(p.org_code) = LOWER(?)))`;
           countParams.push(orgCode, orgCode);
         }
+        if (pdtIdParam !== null && !isNaN(pdtIdParam)) {
+          countSql += ` AND v.pdt_id = ?`;
+          countParams.push(pdtIdParam);
+        }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          countSql += ` AND LOWER(v.status) = ?`;
-          countParams.push(statusParam);
+          if (statusParam === 'active') {
+            countSql += ` AND (LOWER(v.status) = 'active' OR LOWER(v.status) = 'live')`;
+          } else {
+            countSql += ` AND LOWER(v.status) = ?`;
+            countParams.push(statusParam);
+          }
         }
         if (q) {
           countSql += ` AND (LOWER(v.name) LIKE ? OR LOWER(v.sku) LIKE ? OR LOWER(v.var_code) LIKE ?)`;
@@ -618,6 +669,7 @@ class ContentController {
             img: r.primary_img,
             other_images: safeJsonParse(r.imgs, []),
             imgs: safeJsonParse(r.imgs, []),
+            url_slug: r.url_slug || '',
           },
           createdBy: currentUser || 'Organization Admin',
           created_by_name: currentUser || 'Organization Admin',
@@ -1307,6 +1359,7 @@ class ContentController {
             img: r.primary_img,
             other_images: safeJsonParse(r.imgs, []),
             imgs: safeJsonParse(r.imgs, []),
+            url_slug: r.url_slug || '',
           },
           createdBy: currentUser || 'Organization Admin',
           created_by_name: currentUser || 'Organization Admin',
@@ -1447,6 +1500,7 @@ class ContentController {
           name: title || payload?.catalog_name || payload?.name || 'Untitled Catalog',
           category: payload?.category || payload?.catalog_category || null,
           file_url: payload?.file_url || payload?.pdf_url || '#',
+          file_url_priced: payload?.file_url_priced || payload?.file_url_price || payload?.file_url_with_price || null,
           thumbnail_img: payload?.thumbnail_img || payload?.thumbnail || payload?.cover_image || null,
           publish_year: payload?.publish_year || null,
           product_page_thumbnail: payload?.product_page_thumbnail || null,
@@ -1910,11 +1964,12 @@ class ContentController {
         } catch (e) { }
         const pageGroupsStr = payload?.page_groups ? (typeof payload.page_groups === 'object' ? JSON.stringify(payload.page_groups) : String(payload.page_groups)) : (oldVal?.page_groups || null);
         await pool.execute(
-          `UPDATE tb_web_catalogs SET name = ?, category = ?, file_url = ?, thumbnail_img = ?, publish_year = ?, product_page_thumbnail = ?, page_name = ?, image_1 = ?, image_2 = ?, page_groups = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          `UPDATE tb_web_catalogs SET name = ?, category = ?, file_url = ?, file_url_priced = ?, thumbnail_img = ?, publish_year = ?, product_page_thumbnail = ?, page_name = ?, image_1 = ?, image_2 = ?, page_groups = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [
             title,
             payload.category || null,
             payload.file_url || '#',
+            payload.file_url_priced || payload.file_url_price || payload.file_url_with_price || null,
             payload.thumbnail_img || null,
             payload.publish_year || null,
             payload.product_page_thumbnail || null,
@@ -3503,7 +3558,8 @@ class ContentController {
   // GET /cpanel-api/blogs
   async getBlogs(req, res) {
     try {
-      const orgCode = req.query.org_code || 'techtrole';
+      const user = extractUserFromReq(req);
+      const orgCode = req.query.org_code || user?.org_code || req.user?.org_code || 'taiton';
       const blogs = await contentService.getBlogs(orgCode);
       return res.status(200).json({
         success: true,

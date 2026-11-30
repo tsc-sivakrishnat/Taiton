@@ -75,20 +75,25 @@ const SUPPORT_QUERIES = {
 
   // Web Contact Form Responses (tb_web_contact)
   GET_ALL_WEB_RESPONSES: `
-    SELECT id, org_code, full_name, email, phone, subject, message, is_read, created_at
+    SELECT id, org_code, request_type, full_name, email, phone, subject, message, resume_url, status, is_read, created_at
     FROM tb_web_contact
     WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
     ORDER BY id DESC
   `,
 
   INSERT_WEB_RESPONSE: `
-    INSERT INTO tb_web_contact (org_code, full_name, email, phone, subject, message, is_read)
-    VALUES (?, ?, ?, ?, ?, ?, 0)
+    INSERT INTO tb_web_contact (org_code, request_type, full_name, email, phone, subject, message, resume_url, status, is_read)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
   `,
 
-  MARK_WEB_RESPONSE_READ: `
+  UPDATE_WEB_RESPONSE: `
     UPDATE tb_web_contact
-    SET is_read = 1
+    SET status = COALESCE(?, status), is_read = COALESCE(?, is_read)
+    WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+  `,
+
+  DELETE_WEB_RESPONSE: `
+    DELETE FROM tb_web_contact
     WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR ? IS NULL)
   `,
 };

@@ -13,9 +13,9 @@ function getOrgCode(req) {
   if (explicit) return explicit;
 
   const userOrg = req.user?.org_code || req.user?.orgCode;
-  // If the user is a platform admin with 'techtrole', default target tenant is 'taiton'
+  // If the user is a platform admin with 'techtrole' or unassigned, default tenant is 'tait'
   if (!userOrg || userOrg === 'techtrole') {
-    return 'taiton';
+    return 'tait';
   }
   return userOrg;
 }
@@ -224,6 +224,31 @@ class UiLayoutController {
       return res.status(400).json({
         success: false,
         message: error.message || 'Failed to publish component configuration',
+        error: error.message,
+      });
+    }
+  }
+
+  // POST /cpanel-api/ui-layouts/restore-defaults
+  async restoreDefaults(req, res) {
+    try {
+      const { pool, prodPool } = require('../../resources/connection');
+      const { seedUiLayouts } = require('../../resources/seedUiLayouts');
+      const connection = await pool.getConnection();
+      try {
+        await seedUiLayouts(connection, prodPool, { forceOverwrite: true });
+        return res.status(200).json({
+          success: true,
+          message: 'UI Layouts successfully restored to default configuration in database.',
+        });
+      } finally {
+        connection.release();
+      }
+    } catch (error) {
+      console.error('[UiLayoutController.restoreDefaults] Error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to restore UI Layouts defaults',
         error: error.message,
       });
     }

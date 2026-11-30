@@ -24,10 +24,10 @@ class UiLayoutService {
     }
 
     const components = await uiLayoutQueries.getComponentsByPageRouteId(page.id);
-    // Exclude static components (5-pillar bar and solutions) from dynamic UI layout management
+    // Exclude static 5 pillar bar on home page, but keep all manageable components
     const manageableComponents = components.filter((c) => {
-      const k = String(c.component_key || c.label || '').toLowerCase();
-      return !k.includes('pillar') && !k.includes('solution');
+      const k = String(c.component_key || c.label || '').toLowerCase().trim();
+      return k !== 'pillars' && k !== '5 pillars bar';
     });
 
     return {
@@ -202,8 +202,8 @@ class UiLayoutService {
 
     const statusMsg = status === 'pending_approval'
       ? 'submitted for review and approval'
-      : status === 'approved'
-      ? 'approved for release'
+      : (status === 'approved' || status === 'ready_to_live')
+      ? 'saved successfully in database'
       : 'saved as draft';
 
     return {

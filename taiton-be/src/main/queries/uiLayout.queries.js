@@ -104,13 +104,16 @@ const uiLayoutQueries = {
    * Retrieve current configuration (both draft and live) for a page component
    */
   async getComponentConfig(orgCode, pageRouteId, componentId) {
+    const cleanOrg = orgCode || 'tait';
     const [pcRows] = await pool.query(
       `SELECT pc.*, t.template_key as active_template_key, t.label as active_template_label
        FROM tb_ui_page_components pc
        LEFT JOIN tb_ui_templates t ON pc.active_template_id = t.id
-       WHERE pc.org_code = ? AND pc.page_route_id = ? AND pc.component_id = ?
+       WHERE (pc.org_code = ? OR pc.org_code = 'tait' OR pc.org_code = 'taiton')
+         AND pc.page_route_id = ? AND pc.component_id = ?
+       ORDER BY (pc.org_code = ?) DESC
        LIMIT 1`,
-      [orgCode, Number(pageRouteId), Number(componentId)]
+      [cleanOrg, Number(pageRouteId), Number(componentId), cleanOrg]
     );
 
     const pageComponent = pcRows[0] || null;
@@ -131,7 +134,7 @@ const uiLayoutQueries = {
       [pageComponent.id]
     );
 
-    const draft = contentRows.find((r) => r.status === 'draft') || null;
+    const draft = contentRows.find((r) => r.status === 'ready_to_live' || r.status === 'approved' || r.status === 'pending_approval' || r.status === 'draft') || null;
     const live = contentRows.find((r) => r.status === 'live') || null;
 
     return {
@@ -145,7 +148,7 @@ const uiLayoutQueries = {
    * Upsert component configuration as Draft or Pending Approval
    */
   async saveDraftConfig({ orgCode, pageRouteId, componentId, templateId, contentJson, status = 'draft', userId, componentLabel = '' }) {
-    const targetStatus = status === 'pending_approval' ? 'pending_approval' : (status === 'approved' || status === 'ready_to_live') ? 'approved' : 'draft';
+    const targetStatus = status === 'draft' ? 'draft' : status === 'pending_approval' ? 'pending_approval' : 'ready_to_live';
 
     // 1. Ensure or update tb_ui_page_components
     const [existingPc] = await pool.query(
@@ -176,7 +179,7 @@ const uiLayoutQueries = {
 
     // 2. Check if a non-live record exists in tb_ui_component_content
     const [existingNonLive] = await pool.query(
-      `SELECT id FROM tb_ui_component_content WHERE page_component_id = ? AND status IN ('draft', 'pending_approval', 'approved') LIMIT 1`,
+      `SELECT id FROM tb_ui_component_content WHERE page_component_id = ? AND status IN ('draft', 'pending_approval', 'approved', 'ready_to_live') LIMIT 1`,
       [pageComponentId]
     );
 
@@ -283,6 +286,7 @@ const uiLayoutQueries = {
    * Retrieve published component configurations for a page (Public Web UI)
    */
   async getPublishedPageConfig(orgCode, pageRouteId) {
+    const cleanOrg = orgCode || 'tait';
     const [rows] = await pool.query(
       `SELECT 
          c.id as component_id,
@@ -296,14 +300,14 @@ const uiLayoutQueries = {
          cnt.updated_at
        FROM tb_ui_components c
        JOIN tb_ui_page_components pc 
-         ON c.id = pc.component_id AND pc.org_code = ? AND pc.status != 'inactive'
+         ON c.id = pc.component_id AND (pc.org_code = ? OR pc.org_code = 'tait' OR pc.org_code = 'taiton') AND pc.status != 'inactive'
        JOIN tb_ui_component_content cnt 
          ON cnt.page_component_id = pc.id AND cnt.status = 'live'
        JOIN tb_ui_templates t 
          ON cnt.template_id = t.id
        WHERE c.page_route_id = ? AND c.status = 'active'
        ORDER BY pc.sort_order ASC, c.id ASC`,
-      [orgCode, Number(pageRouteId)]
+      [cleanOrg, Number(pageRouteId)]
     );
     return rows;
   },

@@ -191,15 +191,27 @@ class SupportService {
 
   async createWebResponse(orgCode, data) {
     const cleanOrg = orgCode ?? null;
-    const { full_name, email, phone = null, subject = null, message } = data;
+    const {
+      request_type = data.requestType || 'inquiry',
+      full_name = data.customerName || data.name || '',
+      email = data.customerEmail || data.email || '',
+      phone = data.customerPhone || data.phone || null,
+      subject = null,
+      message = data.message || '',
+      resume_url = data.resume_url || data.resumeUrl || null,
+      status = 'new',
+    } = data;
     try {
       const [result] = await pool.execute(SUPPORT_QUERIES.INSERT_WEB_RESPONSE, [
         cleanOrg,
+        request_type,
         full_name,
         email,
         phone,
         subject,
         message,
+        resume_url,
+        status,
       ]);
       return result.insertId;
     } catch (e) {
@@ -208,22 +220,28 @@ class SupportService {
           CREATE TABLE IF NOT EXISTS tb_web_contact (
             id INT AUTO_INCREMENT PRIMARY KEY,
             org_code VARCHAR(100) NULL,
+            request_type VARCHAR(50) DEFAULT 'inquiry',
             full_name VARCHAR(255) NULL,
             email VARCHAR(255) NULL,
             phone VARCHAR(100) NULL,
             subject VARCHAR(255) NULL,
             message TEXT NULL,
+            resume_url VARCHAR(500) NULL,
+            status VARCHAR(50) DEFAULT 'new',
             is_read TINYINT(1) DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         `);
         const [result] = await pool.execute(SUPPORT_QUERIES.INSERT_WEB_RESPONSE, [
           cleanOrg,
+          request_type,
           full_name,
           email,
           phone,
           subject,
           message,
+          resume_url,
+          status,
         ]);
         return result.insertId;
       }
@@ -231,10 +249,33 @@ class SupportService {
     }
   }
 
+  async updateWebResponse(id, orgCode, data) {
+    const cleanOrg = orgCode ?? null;
+    const { status = null, is_read = 1 } = data;
+    await pool.execute(SUPPORT_QUERIES.UPDATE_WEB_RESPONSE, [
+      status,
+      is_read,
+      id,
+      cleanOrg,
+      cleanOrg,
+    ]);
+    return true;
+  }
+
+  async deleteWebResponse(id, orgCode) {
+    const cleanOrg = orgCode ?? null;
+    await pool.execute(SUPPORT_QUERIES.DELETE_WEB_RESPONSE, [
+      id,
+      cleanOrg,
+      cleanOrg,
+    ]);
+    return true;
+  }
+
   async markWebResponseRead(id, orgCode) {
     const cleanOrg = orgCode ?? null;
-    const [result] = await pool.execute(SUPPORT_QUERIES.MARK_WEB_RESPONSE_READ, [id, cleanOrg, cleanOrg]);
-    return result.affectedRows > 0;
+    await pool.execute(SUPPORT_QUERIES.UPDATE_WEB_RESPONSE, [null, 1, id, cleanOrg, cleanOrg]);
+    return true;
   }
 }
 

@@ -88,8 +88,10 @@ class NotificationsController {
       const [unreadRows] = await pool.execute(
         `SELECT n.id FROM tb_org_notifications n
          LEFT JOIN tb_org_readrecepits r ON n.id = r.notification_id AND r.read_by = ?
-         WHERE LOWER(n.org_code) = LOWER(?) AND (n.sent_to = ? OR n.sent_to = 0) AND r.id IS NULL`,
-        [userId, orgCode, userId]
+         WHERE (LOWER(n.org_code) = LOWER(?) OR ? IS NULL)
+           AND (n.sent_to = ? OR n.sent_to = 0 OR n.sent_to = 'all' OR n.sent_to IS NULL)
+           AND r.id IS NULL`,
+        [userId, orgCode, orgCode, userId]
       );
 
       for (const n of unreadRows) {
@@ -108,6 +110,54 @@ class NotificationsController {
       return res.status(500).json({
         success: false,
         message: 'Failed to mark all as read',
+        error: error.message,
+      });
+    }
+  }
+
+  // DELETE /cpanel-api/notifications or POST /cpanel-api/notifications/clear
+  async clearAll(req, res) {
+    try {
+      const orgCode = req.query.org_code || req.user?.org_code;
+      const userId = req.user?.id || 0;
+
+      await pool.execute(
+        `DELETE FROM tb_org_notifications 
+         WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+           AND (sent_to = ? OR sent_to = 0 OR sent_to = 'all' OR sent_to IS NULL)`,
+        [orgCode, orgCode, userId]
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: 'All notifications cleared successfully',
+      });
+    } catch (error) {
+      console.error('[NotificationsController.clearAll] Error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to clear notifications',
+        error: error.message,
+      });
+    }
+  }
+
+  // DELETE /cpanel-api/notifications/:id
+  async deleteNotification(req, res) {
+    try {
+      const { id } = req.params;
+      await pool.execute(`DELETE FROM tb_org_readrecepits WHERE notification_id = ?`, [id]);
+      await pool.execute(`DELETE FROM tb_org_notifications WHERE id = ?`, [id]);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Notification deleted successfully',
+      });
+    } catch (error) {
+      console.error('[NotificationsController.deleteNotification] Error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to delete notification',
         error: error.message,
       });
     }

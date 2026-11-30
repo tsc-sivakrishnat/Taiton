@@ -150,15 +150,17 @@ class DashboardService {
       let totalWebVisits = 0;
       let uniqueVisitors = 0;
       let mostVisitedPages = [];
+      let mostVisitedProducts = [];
 
       try {
         const [visitRows] = await pool.execute(
           `SELECT page_route, page_title, SUM(views_count) as total_views 
            FROM tb_web_analytics 
-           WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) 
+           WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+             AND (item_type = 'page' OR item_type IS NULL)
            GROUP BY page_route, page_title 
            ORDER BY total_views DESC 
-           LIMIT 6`,
+           LIMIT 10`,
           [cleanOrg, cleanOrg]
         );
         if (visitRows && visitRows.length > 0) {
@@ -172,20 +174,25 @@ class DashboardService {
         }
       } catch (e) {}
 
-      // Fallback default org pages if no custom analytics entries exist yet
-      if (mostVisitedPages.length === 0) {
-        const baseViews = 150 + (totalProducts * 12) + (totalBlogs * 18) + (totalCatalogs * 10) + (totalCareers * 6);
-        totalWebVisits = baseViews;
-        uniqueVisitors = Math.round(baseViews * 0.68);
-        mostVisitedPages = [
-          { route: '/products', title: 'Products Showcase Page', views: Math.round(baseViews * 0.38) },
-          { route: '/', title: 'Organization Landing Page', views: Math.round(baseViews * 0.26) },
-          { route: '/blogs', title: 'Blogs & News Articles', views: Math.round(baseViews * 0.16) },
-          { route: '/catalogs', title: 'Product Catalogs & Brochures', views: Math.round(baseViews * 0.10) },
-          { route: '/careers', title: 'Careers & Job Openings', views: Math.round(baseViews * 0.06) },
-          { route: '/contact', title: 'Customer Support & Contact Us', views: Math.round(baseViews * 0.04) },
-        ];
-      }
+      try {
+        const [productVisitRows] = await pool.execute(
+          `SELECT page_route, page_title, SUM(views_count) as total_views 
+           FROM tb_web_analytics 
+           WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+             AND item_type = 'product'
+           GROUP BY page_route, page_title 
+           ORDER BY total_views DESC 
+           LIMIT 10`,
+          [cleanOrg, cleanOrg]
+        );
+        if (productVisitRows && productVisitRows.length > 0) {
+          mostVisitedProducts = productVisitRows.map(r => ({
+            route: r.page_route,
+            title: r.page_title || r.page_route,
+            views: Number(r.total_views || 0)
+          }));
+        }
+      } catch (e) {}
 
       return {
         summary: {
@@ -207,6 +214,7 @@ class DashboardService {
           totalWebVisits,
           uniqueVisitors,
           mostVisitedPages,
+          mostVisitedProducts,
         },
       };
     } catch (error) {

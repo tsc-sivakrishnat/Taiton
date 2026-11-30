@@ -233,6 +233,32 @@ class SupportController {
     }
   }
 
+  // PATCH /cpanel-api/customer-requests/:id or /cpanel-api/web-responses/:id
+  async updateWebResponse(req, res) {
+    try {
+      const { id } = req.params;
+      const orgCode = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+      await supportService.updateWebResponse(id, orgCode, req.body);
+      return res.status(200).json({ success: true, message: 'Web response updated' });
+    } catch (error) {
+      console.error('[SupportController.updateWebResponse] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to update web response', error: error.message });
+    }
+  }
+
+  // DELETE /cpanel-api/customer-requests/:id or /cpanel-api/web-responses/:id
+  async deleteWebResponse(req, res) {
+    try {
+      const { id } = req.params;
+      const orgCode = req.user?.org_code || req.query.org_code || null;
+      await supportService.deleteWebResponse(id, orgCode);
+      return res.status(200).json({ success: true, message: 'Web response deleted' });
+    } catch (error) {
+      console.error('[SupportController.deleteWebResponse] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to delete web response', error: error.message });
+    }
+  }
+
   // Alias methods for customer requests / web responses
   async getResponses(req, res) {
     return this.getWebResponses(req, res);

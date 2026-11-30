@@ -1,7 +1,8 @@
 const mysql = require('mysql2/promise');
 const dotenv = require('dotenv');
 
-dotenv.config();
+const path = require('path');
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 const pool = mysql.createPool({
   host: process.env.DB_HOST,
@@ -448,6 +449,28 @@ async function ensureSchema() {
     try { await connection.query(`ALTER TABLE tb_pdt_products ADD COLUMN default_colour varchar(100) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_pdt_products ADD COLUMN colours JSON DEFAULT NULL`); } catch (e) { }
 
+    try {
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS tb_web_contact (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          org_code VARCHAR(100) NULL,
+          request_type VARCHAR(50) DEFAULT 'inquiry',
+          full_name VARCHAR(255) NULL,
+          email VARCHAR(255) NULL,
+          phone VARCHAR(100) NULL,
+          subject VARCHAR(255) NULL,
+          message TEXT NULL,
+          resume_url VARCHAR(500) NULL,
+          status VARCHAR(50) DEFAULT 'new',
+          is_read TINYINT(1) DEFAULT 0,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+      try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN request_type VARCHAR(50) DEFAULT 'inquiry' AFTER org_code`); } catch (e) { }
+      try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN resume_url VARCHAR(500) NULL AFTER message`); } catch (e) { }
+      try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN status VARCHAR(50) DEFAULT 'new' AFTER resume_url`); } catch (e) { }
+    } catch (e) { }
+
     try { await connection.query(`ALTER TABLE tb_pdt_variants ADD COLUMN org_code varchar(40) DEFAULT 'taiton' AFTER id`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_pdt_variants ADD COLUMN discount decimal(12,2) DEFAULT 0.00`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_pdt_variants ADD COLUMN discount_type varchar(20) DEFAULT 'percentage'`); } catch (e) { }
@@ -456,10 +479,27 @@ async function ensureSchema() {
     try { await connection.query(`ALTER TABLE tb_pdt_categories ADD COLUMN catalog_id bigint(20) unsigned DEFAULT NULL`); } catch (e) { }
 
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN publish_year varchar(20) DEFAULT NULL`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN file_url_priced varchar(500) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN product_page_thumbnail varchar(500) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN page_name varchar(150) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN image_1 varchar(500) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN image_2 varchar(500) DEFAULT NULL`); } catch (e) { }
+
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS tb_web_analytics (
+        id int NOT NULL AUTO_INCREMENT,
+        org_code varchar(100) DEFAULT NULL,
+        page_route varchar(255) NOT NULL,
+        page_title varchar(255) DEFAULT NULL,
+        item_type varchar(50) DEFAULT 'page',
+        item_id varchar(100) DEFAULT NULL,
+        views_count int DEFAULT 1,
+        created_at timestamp DEFAULT CURRENT_TIMESTAMP,
+        updated_at timestamp DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_org_analytics (org_code, item_type)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
 
     await connection.query(`
       CREATE TABLE IF NOT EXISTS tb_pdt_commons_colors (
@@ -660,6 +700,10 @@ async function ensureSchema() {
 
       // Ensure nav item 73 is labeled 'UI Layouts'
       await connection.query(`UPDATE tb_board_navs SET label = 'UI Layouts' WHERE id = 73`);
+
+      // Seed UI Layouts routes, components, and templates
+      const { seedUiLayouts } = require('./seedUiLayouts');
+      await seedUiLayouts(connection, prodPool);
     } catch (uiErr) {
       console.warn('[Database] UI Layouts schema ensure warning:', uiErr.message);
     }

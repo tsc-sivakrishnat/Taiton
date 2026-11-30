@@ -123,6 +123,44 @@ class ReleaseSyncController {
       });
     }
   }
+
+  // GET /cpanel-api/release/last-batch-items
+  async getLastBatchItems(req, res) {
+    try {
+      const orgCode = req.query.org_code || req.user?.org_code;
+      const data = await releaseSyncService.getLastReleaseItems(orgCode);
+      return res.status(200).json({
+        success: true,
+        data,
+      });
+    } catch (error) {
+      console.error('[ReleaseSyncController.getLastBatchItems] Error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to fetch last release batch items',
+        error: error.message,
+      });
+    }
+  }
+
+  // GET /cpanel-api/release/batch-items/:batchId
+  async getBatchItems(req, res) {
+    try {
+      const { batchId } = req.params;
+      const items = await releaseSyncService.getBatchItems(batchId);
+      return res.status(200).json({
+        success: true,
+        data: items,
+      });
+    } catch (error) {
+      console.error('[ReleaseSyncController.getBatchItems] Error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to fetch batch items',
+        error: error.message,
+      });
+    }
+  }
 }
 
 module.exports = new ReleaseSyncController();

@@ -891,12 +891,13 @@ class ReleaseSyncService {
         );
       } else if (tableName === 'tb_web_catalogs') {
         await prodPool.query(
-          `INSERT INTO tb_web_catalogs (id, org_code, name, category, file_url, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          `INSERT INTO tb_web_catalogs (id, org_code, name, category, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
              name = VALUES(name),
              category = VALUES(category),
              file_url = VALUES(file_url),
+             file_url_priced = VALUES(file_url_priced),
              thumbnail_img = VALUES(thumbnail_img),
              publish_year = VALUES(publish_year),
              product_page_thumbnail = VALUES(product_page_thumbnail),
@@ -913,6 +914,7 @@ class ReleaseSyncService {
             row.name,
             row.category || null,
             row.file_url,
+            row.file_url_priced || null,
             safeSqlJson(row.thumbnail_img),
             row.publish_year || null,
             safeSqlJson(row.product_page_thumbnail),
@@ -1386,6 +1388,86 @@ class ReleaseSyncService {
         revertedAt: r.reverted_at,
       };
     });
+  }
+
+  // Get items sent in a specific release batch
+  async getBatchItems(batchId) {
+    if (!batchId) return [];
+    try {
+      const [rows] = await pool.query(
+        `SELECT id, batch_id as batchId, content_type as contentType, table_name as tableName, 
+                record_id as recordId, title, operation_type as operationType, 
+                source_version as sourceVersion, status, created_at as createdAt 
+         FROM tb_cpanel_release_batch_items 
+         WHERE batch_id = ? 
+         ORDER BY id ASC`,
+        [batchId]
+      );
+      return rows;
+    } catch (err) {
+      console.warn('[ReleaseSyncService.getBatchItems] Error:', err.message);
+      return [];
+    }
+  }
+
+  // Get items sent in the last committed release batch
+  async getLastReleaseItems(orgCode) {
+    const cleanOrg = String(orgCode || '').trim();
+    const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
+    try {
+      const query = isAll
+        ? `SELECT * FROM tb_cpanel_release_batches WHERE status = 'COMMITTED' ORDER BY id DESC LIMIT 1`
+        : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
+      const params = isAll ? [] : [cleanOrg];
+      const [rows] = await pool.query(query, params);
+      
+      let latestBatch = rows && rows.length > 0 ? rows[0] : null;
+      if (!latestBatch) {
+        // Fallback to latest batch regardless of status if no COMMITTED batch
+        const fallbackQuery = isAll
+          ? `SELECT * FROM tb_cpanel_release_batches ORDER BY id DESC LIMIT 1`
+          : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? ORDER BY id DESC LIMIT 1`;
+        const [fallbackRows] = await pool.query(fallbackQuery, params);
+        if (fallbackRows && fallbackRows.length > 0) {
+          latestBatch = fallbackRows[0];
+        }
+      }
+
+      if (!latestBatch) {
+        return { batch: null, items: [] };
+      }
+
+      const items = await this.getBatchItems(latestBatch.id);
+      
+      let breakdown = {};
+      try {
+        breakdown = typeof latestBatch.synced_breakdown === 'string' 
+          ? JSON.parse(latestBatch.synced_breakdown) 
+          : (latestBatch.synced_breakdown || {});
+      } catch (e) { }
+
+      return {
+        batch: {
+          id: latestBatch.id,
+          batchUuid: latestBatch.batch_uuid,
+          orgCode: latestBatch.org_code,
+          releaseVersion: latestBatch.release_version,
+          status: latestBatch.status,
+          totalItems: latestBatch.total_items,
+          syncedBreakdown: breakdown,
+          createdBy: latestBatch.created_by,
+          createdByName: latestBatch.created_by_name || 'Organization Admin',
+          releaseNote: latestBatch.release_note,
+          createdAt: latestBatch.created_at,
+          committedAt: latestBatch.committed_at || latestBatch.created_at,
+          revertedAt: latestBatch.reverted_at,
+        },
+        items,
+      };
+    } catch (err) {
+      console.error('[ReleaseSyncService.getLastReleaseItems] Error:', err.message);
+      return { batch: null, items: [] };
+    }
   }
 
   // Get live status & health indicator
