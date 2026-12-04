@@ -91,10 +91,10 @@ class ReleaseSyncService {
   async getReadyToLiveItems(orgCode) {
     const cleanOrg = String(orgCode || '').trim();
     const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
-    const orgWhere = isAll ? '' : 'AND org_code = ?';
-    const orgWhereC = isAll ? '' : 'AND c.org_code = ?';
-    const orgWhereP = isAll ? '' : 'AND p.org_code = ?';
-    const orgWhereCnt = isAll ? '' : 'AND cnt.org_code = ?';
+    const orgWhere = isAll ? '' : 'AND LOWER(org_code) = LOWER(?)';
+    const orgWhereC = isAll ? '' : 'AND LOWER(c.org_code) = LOWER(?)';
+    const orgWhereP = isAll ? '' : 'AND LOWER(p.org_code) = LOWER(?)';
+    const orgWhereCnt = isAll ? '' : 'AND LOWER(cnt.org_code) = LOWER(?)';
     const params = isAll ? [] : [cleanOrg];
     const syncStatuses = "('ready_to_live', 'approved', 'inactive', 'deleted', 'archived')";
 
@@ -842,7 +842,8 @@ class ReleaseSyncService {
         await prodPool.query('SET FOREIGN_KEY_CHECKS = 0');
       } catch (e) { }
 
-      const recordOrg = row.org_code || orgCode;
+      const explicitOrg = orgCode && String(orgCode).toLowerCase() !== 'all' ? String(orgCode).trim() : '';
+      const recordOrg = explicitOrg || row.org_code || '';
       const rowStatus = String(row.status || '').toLowerCase();
       const isDeactivated = rowStatus === 'inactive' || rowStatus === 'deleted' || rowStatus === 'archived';
       const isHidden = String(row.view || '').toLowerCase() === 'hide';
@@ -1029,6 +1030,7 @@ class ReleaseSyncService {
           `INSERT INTO tb_web_blogs (id, org_code, highlighter, title, description, written_by, status, content_version, created_at, synced_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
+             org_code = VALUES(org_code),
              highlighter = VALUES(highlighter),
              title = VALUES(title),
              description = VALUES(description),
@@ -1069,6 +1071,7 @@ class ReleaseSyncService {
           `INSERT INTO tb_web_careers (id, org_code, title, department, location, employment_type, description, requirements, apply_link, status, content_version, synced_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
+             org_code = VALUES(org_code),
              title = VALUES(title),
              department = VALUES(department),
              location = VALUES(location),
@@ -1223,6 +1226,7 @@ class ReleaseSyncService {
           `INSERT INTO tb_web_feed (id, org_code, feed_type, ref_table, ref_id, title, summary, img, status, content_version, created_at, published_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
+             org_code = VALUES(org_code),
              feed_type = VALUES(feed_type),
              ref_table = VALUES(ref_table),
              ref_id = VALUES(ref_id),
@@ -1279,8 +1283,8 @@ class ReleaseSyncService {
           } else {
             prodPcId = existPc[0].id;
             await prodPool.query(
-              `UPDATE tb_ui_page_components SET active_template_id = ?, sort_order = ?, status = 'live', synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
-              [item.template_id || item.active_template_id, item.pc_sort_order || 0, prodPcId]
+              `UPDATE tb_ui_page_components SET org_code = ?, active_template_id = ?, sort_order = ?, status = 'live', synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
+              [recordOrg, item.template_id || item.active_template_id, item.pc_sort_order || 0, prodPcId]
             );
           }
 
@@ -1428,7 +1432,7 @@ class ReleaseSyncService {
       const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
       const query = isAll
         ? `SELECT * FROM tb_cpanel_release_batches WHERE status = 'COMMITTED' ORDER BY id DESC LIMIT 1`
-        : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
+        : `SELECT * FROM tb_cpanel_release_batches WHERE LOWER(org_code) = LOWER(?) AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
       const params = isAll ? [] : [cleanOrg];
       const [rows] = await pool.query(query, params);
       if (rows.length > 0) targetBatch = rows[0];
@@ -1709,7 +1713,7 @@ class ReleaseSyncService {
     const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
     const query = isAll
       ? `SELECT * FROM tb_cpanel_release_batches ORDER BY id DESC LIMIT 50`
-      : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? ORDER BY id DESC LIMIT 50`;
+      : `SELECT * FROM tb_cpanel_release_batches WHERE LOWER(org_code) = LOWER(?) ORDER BY id DESC LIMIT 50`;
     const params = isAll ? [] : [cleanOrg];
     const [rows] = await pool.query(query, params);
 
@@ -1764,7 +1768,7 @@ class ReleaseSyncService {
     try {
       const query = isAll
         ? `SELECT * FROM tb_cpanel_release_batches WHERE status = 'COMMITTED' ORDER BY id DESC LIMIT 1`
-        : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
+        : `SELECT * FROM tb_cpanel_release_batches WHERE LOWER(org_code) = LOWER(?) AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
       const params = isAll ? [] : [cleanOrg];
       const [rows] = await pool.query(query, params);
       
@@ -1773,7 +1777,7 @@ class ReleaseSyncService {
         // Fallback to latest batch regardless of status if no COMMITTED batch
         const fallbackQuery = isAll
           ? `SELECT * FROM tb_cpanel_release_batches ORDER BY id DESC LIMIT 1`
-          : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? ORDER BY id DESC LIMIT 1`;
+          : `SELECT * FROM tb_cpanel_release_batches WHERE LOWER(org_code) = LOWER(?) ORDER BY id DESC LIMIT 1`;
         const [fallbackRows] = await pool.query(fallbackQuery, params);
         if (fallbackRows && fallbackRows.length > 0) {
           latestBatch = fallbackRows[0];
@@ -1823,7 +1827,7 @@ class ReleaseSyncService {
     const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
     const query = isAll
       ? `SELECT * FROM tb_cpanel_release_batches WHERE status = 'COMMITTED' ORDER BY id DESC LIMIT 1`
-      : `SELECT * FROM tb_cpanel_release_batches WHERE org_code = ? AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
+      : `SELECT * FROM tb_cpanel_release_batches WHERE LOWER(org_code) = LOWER(?) AND status = 'COMMITTED' ORDER BY id DESC LIMIT 1`;
     const params = isAll ? [] : [cleanOrg];
     const [latest] = await pool.query(query, params);
 
@@ -1832,7 +1836,10 @@ class ReleaseSyncService {
     let prodDbOnline = true;
     let prodItemCount = 0;
     try {
-      const [pRows] = await prodPool.query(`SELECT COUNT(*) as count FROM tb_pdt_products WHERE status = 'live'`);
+      const prodCountQuery = isAll
+        ? `SELECT COUNT(*) as count FROM tb_pdt_products WHERE status = 'live'`
+        : `SELECT COUNT(*) as count FROM tb_pdt_products WHERE status = 'live' AND LOWER(org_code) = LOWER(?)`;
+      const [pRows] = await prodPool.query(prodCountQuery, params);
       prodItemCount = pRows[0]?.count || 0;
     } catch (e) {
       prodDbOnline = false;
