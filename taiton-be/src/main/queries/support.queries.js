@@ -75,26 +75,26 @@ const SUPPORT_QUERIES = {
 
   // Web Contact Form Responses (tb_web_contact)
   GET_ALL_WEB_RESPONSES: `
-    SELECT id, org_code, request_type, full_name, email, phone, subject, message, resume_url, status, is_read, created_at
+    SELECT id, org_code, request_type, full_name, email, phone, subject, message, metadata_json, resume_url, status, is_read, created_at
     FROM tb_web_contact
-    WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+    WHERE (? IS NULL OR LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
     ORDER BY id DESC
   `,
 
   INSERT_WEB_RESPONSE: `
-    INSERT INTO tb_web_contact (org_code, request_type, full_name, email, phone, subject, message, resume_url, status, is_read)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    INSERT INTO tb_web_contact (org_code, request_type, full_name, email, phone, subject, message, metadata_json, resume_url, status, is_read)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
   `,
 
   UPDATE_WEB_RESPONSE: `
     UPDATE tb_web_contact
     SET status = COALESCE(?, status), is_read = COALESCE(?, is_read)
-    WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+    WHERE id = ? AND (? IS NULL OR LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
   `,
 
   DELETE_WEB_RESPONSE: `
     DELETE FROM tb_web_contact
-    WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+    WHERE id = ? AND (? IS NULL OR LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
   `,
 };
 

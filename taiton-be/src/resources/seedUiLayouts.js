@@ -27,6 +27,7 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
       { page: 'Awards and Achievements', route: '/awards' },
       { page: 'Exhibitions and Events', route: '/events' },
       { page: 'AboutUs Page', route: '/about-us' },
+      { page: 'Videos Page', route: '/videos' },
     ];
 
     for (const tr of targetRoutes) {
@@ -67,6 +68,11 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
       `SELECT id FROM tb_config_routes WHERE type = 'web' AND (route = '/about-us' OR LOWER(page) LIKE '%about%') LIMIT 1`
     );
     const aboutRouteId = aboutRouteRows[0]?.id || 24;
+
+    const [videosRouteRows] = await connection.query(
+      `SELECT id FROM tb_config_routes WHERE type = 'web' AND (route = '/videos' OR LOWER(page) LIKE '%video%') LIMIT 1`
+    );
+    const videosRouteId = videosRouteRows[0]?.id || 39;
 
     // 2. Define Components & Templates Structure
     const componentDefs = [
@@ -203,22 +209,8 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
         defaultConfig: {
           layoutId: 'testimonials-slider',
           title: 'Client Testimonials',
-          items: [
-            {
-              id: 1,
-              name: 'Rahul Sharma',
-              location: 'Hyderabad',
-              description: 'Excellent product quality and professional service. Very happy with the overall experience.',
-              image: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
-            },
-            {
-              id: 2,
-              name: 'Priya Reddy',
-              location: 'Bengaluru',
-              description: 'Great experience with TAITON. The team was helpful, responsive and professional.',
-              image: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=200&q=80',
-            },
-          ],
+          selectedTestimonialIds: [],
+          items: [],
         },
       },
 
@@ -356,6 +348,33 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
                 members: [
                   { id: 1, name: 'Executive Leadership', designation: 'Managing Director', image: '/images/team/member1.webp' },
                 ],
+              },
+            },
+          ]
+        : []),
+
+      // === Videos Page Components ===
+      ...(videosRouteId
+        ? [
+            {
+              pageRouteId: videosRouteId,
+              componentKey: 'featured-videos',
+              label: 'Featured Video Spotlight',
+              sortOrder: 1,
+              templates: [
+                {
+                  templateKey: 'featured-videos-spotlight',
+                  label: 'Featured Video + Right-Side Videos',
+                  schema: { type: 'featured-videos', mainMax: 1, subMax: 2 },
+                },
+              ],
+              defaultConfig: {
+                layoutId: 'featured-videos-spotlight',
+                title: 'FEATURED VIDEO',
+                mainVideoId: null,
+                mainVideo: null,
+                subVideoIds: [],
+                subVideos: [],
               },
             },
           ]

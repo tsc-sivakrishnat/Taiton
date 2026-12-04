@@ -10,6 +10,9 @@ router.get('/ui-layouts/pages/:pageId/components/:componentId/config', (req, res
 router.post('/ui-layouts/pages/:pageId/components/:componentId/config', (req, res) => uiLayoutController.saveDraft(req, res));
 router.post('/ui-layouts/pages/:pageId/components/:componentId/publish', (req, res) => uiLayoutController.publish(req, res));
 router.post('/ui-layouts/restore-defaults', (req, res) => uiLayoutController.restoreDefaults(req, res));
+router.get('/ui-layouts/testimonials', (req, res) => uiLayoutController.getTestimonials(req, res));
+router.post('/ui-layouts/testimonials', (req, res) => uiLayoutController.createTestimonial(req, res));
+router.delete('/ui-layouts/testimonials/:id', (req, res) => uiLayoutController.deleteTestimonial(req, res));
 
 module.exports = router;
 

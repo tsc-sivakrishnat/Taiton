@@ -43,6 +43,7 @@ function ensureValidJsonOrNull(val, asArray = false) {
 
 class ReleaseSyncService {
   constructor() {
+    this._prodCatalogHasPricedCol = null;
     this.backupDir = path.join(__dirname, '../../../../backups');
     if (!fs.existsSync(this.backupDir)) {
       try {
@@ -50,6 +51,39 @@ class ReleaseSyncService {
       } catch (e) {
         console.error('[ReleaseSyncService] Failed to create backup directory:', e.message);
       }
+    }
+  }
+
+  async ensureProdSettingsTable() {
+    try {
+      await prodPool.query(`
+        CREATE TABLE IF NOT EXISTS tb_web_settings (
+          setting_key varchar(100) NOT NULL,
+          setting_value text DEFAULT NULL,
+          updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (setting_key)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+    } catch (e) {
+      console.warn('[ReleaseSyncService.ensureProdSettingsTable] Warning:', e.message);
+    }
+  }
+
+  async ensureProdCatalogsColumns() {
+    if (this._prodCatalogHasPricedCol === true) return true;
+    try {
+      const [cols] = await prodPool.query("SHOW COLUMNS FROM tb_web_catalogs LIKE 'file_url_priced'");
+      if (cols.length > 0) {
+        this._prodCatalogHasPricedCol = true;
+        return true;
+      }
+      await prodPool.query('ALTER TABLE tb_web_catalogs ADD COLUMN file_url_priced VARCHAR(500) NULL AFTER file_url');
+      this._prodCatalogHasPricedCol = true;
+      return true;
+    } catch (e) {
+      console.warn('[ReleaseSyncService] Could not add file_url_priced to web_schema.tb_web_catalogs:', e.message);
+      this._prodCatalogHasPricedCol = false;
+      return false;
     }
   }
 
@@ -124,9 +158,9 @@ class ReleaseSyncService {
 
     // 8. SEO
     const [seo] = await pool.query(
-      `SELECT id, org_code, title as name, description as summary, 'seo' as type, status, updated_at, content_version
+      `SELECT id, org_code, title as name, COALESCE(route_ext, description) as summary, 'seo' as type, status, updated_at, content_version
        FROM tb_web_seo 
-       WHERE (status = 'ready_to_live' OR status = 'approved') ${orgWhere}`,
+       WHERE status IN ${syncStatuses} ${orgWhere}`,
       params
     );
 
@@ -166,6 +200,67 @@ class ReleaseSyncService {
       params
     );
 
+    // 12. Videos
+    let videos = [];
+    try {
+      const [vidRows] = await pool.query(
+        `SELECT id, org_code, title as name, CONCAT(UPPER(category), COALESCE(CONCAT(' • ', duration), '')) as summary, 'video' as type, status, view, updated_at, content_version
+         FROM tb_web_videos
+         WHERE status IN ${syncStatuses} ${orgWhere}`,
+        params
+      );
+      videos = vidRows;
+    } catch (e) { }
+
+    // 13. Site Settings (e.g. Storefront Product Price Visibility)
+    let siteSettings = [];
+    try {
+      await this.ensureProdSettingsTable();
+      let livePriceMode = 'logged_in';
+      const [liveSettingRows] = await prodPool.query(
+        `SELECT setting_value FROM tb_web_settings WHERE setting_key = 'price_visibility' LIMIT 1`
+      );
+      if (liveSettingRows.length > 0 && liveSettingRows[0].setting_value) {
+        livePriceMode = liveSettingRows[0].setting_value;
+      }
+
+      const [orgRows] = await pool.query(
+        `SELECT id, org_code, org_name, ui_prefs, updated_at FROM tb_board_organizations ${isAll ? '' : 'WHERE LOWER(org_code) = LOWER(?)'}`,
+        params
+      );
+      const MODE_LABELS = {
+        logged_in: 'Logged-in users only',
+        hidden: 'Hidden for all visitors',
+        all: 'Visible for all visitors',
+      };
+      for (const org of orgRows) {
+        let prefs = {};
+        if (org.ui_prefs) {
+          try {
+            prefs = typeof org.ui_prefs === 'string' ? JSON.parse(org.ui_prefs) : org.ui_prefs;
+          } catch (_) {}
+        }
+        const branding = prefs.branding || prefs || {};
+        const draftMode = branding.priceVisibility;
+        if (
+          draftMode &&
+          ['logged_in', 'hidden', 'all'].includes(draftMode) &&
+          (branding.priceVisibilityPendingLive === true || draftMode !== livePriceMode)
+        ) {
+          siteSettings.push({
+            id: org.id,
+            org_code: org.org_code,
+            name: 'Storefront Product Price Visibility',
+            summary: `Mode: ${MODE_LABELS[draftMode] || draftMode}`,
+            type: 'site_setting',
+            status: 'ready_to_live',
+            updated_at: org.updated_at || new Date(),
+            content_version: 1,
+          });
+        }
+      }
+    } catch (e) { }
+
     const rawList = [
       ...categories,
       ...subcategories,
@@ -178,6 +273,8 @@ class ReleaseSyncService {
       ...uiElements,
       ...uiLayouts,
       ...spaces,
+      ...videos,
+      ...siteSettings,
     ];
 
     // Determine operation type (CREATE vs UPDATE vs DELETE) by checking target production DB
@@ -187,13 +284,17 @@ class ReleaseSyncService {
         const isDeactivating = deactivatedStatuses.has(String(item.status || '').toLowerCase());
         let opType = 'CREATE';
         try {
+          if (item.type === 'site_setting') {
+            const [sRows] = await prodPool.query(
+              `SELECT setting_key FROM tb_web_settings WHERE setting_key = 'price_visibility' LIMIT 1`
+            );
+            opType = sRows.length > 0 ? 'UPDATE' : 'CREATE';
+            return { ...item, operationType: opType };
+          }
           const targetTable = this.getTargetTableName(item.type);
           if (targetTable) {
-            const hasStatusCol = targetTable !== 'tb_web_seo';
             const [existRows] = await prodPool.query(
-              hasStatusCol
-                ? `SELECT id, status FROM ${targetTable} WHERE id = ? LIMIT 1`
-                : `SELECT id FROM ${targetTable} WHERE id = ? LIMIT 1`,
+              `SELECT id, status FROM ${targetTable} WHERE id = ? LIMIT 1`,
               [item.id]
             );
             if (existRows.length > 0) {
@@ -233,8 +334,12 @@ class ReleaseSyncService {
       catalogs: byType('catalog'),
       seo: byType('seo'),
       uiElements: byType('ui_element'),
+      uiLayout: byType('ui_layout'),
       uiLayouts: byType('ui_layout'),
       spaces: byType('space'),
+      videos: byType('video'),
+      siteSettings: byType('site_setting'),
+      site_settings: byType('site_setting'),
       allItems,
     };
   }
@@ -258,6 +363,10 @@ class ReleaseSyncService {
       space: 'tb_web_spaces',
       spaces: 'tb_web_spaces',
       explore_space: 'tb_web_spaces',
+      video: 'tb_web_videos',
+      videos: 'tb_web_videos',
+      site_setting: 'tb_web_settings',
+      site_settings: 'tb_web_settings',
     };
     return map[type] || null;
   }
@@ -290,6 +399,7 @@ class ReleaseSyncService {
       { name: 'tb_web_feed', query: `SELECT * FROM tb_web_feed ${orgWhere}` },
       { name: 'tb_web_spaces', query: `SELECT * FROM tb_web_spaces ${orgWhere}` },
       { name: 'tb_web_space_hotspots', query: `SELECT h.* FROM tb_web_space_hotspots h JOIN tb_web_spaces s ON h.space_id = s.id ${isAll ? '' : 'WHERE s.org_code = ?'}` },
+      { name: 'tb_web_videos', query: `SELECT * FROM tb_web_videos ${orgWhere}` },
     ];
 
     const snapshotData = { orgCode: cleanOrg, timestamp, tables: {} };
@@ -318,7 +428,8 @@ class ReleaseSyncService {
     releaseNote = '',
     selectedItemKeys = [],
   }) {
-    const cleanOrg = String(orgCode).trim();
+    const cleanOrg = String(orgCode || '').trim();
+    await this.ensureProdCatalogsColumns();
     const readyItems = await this.getReadyToLiveItems(cleanOrg);
     const itemMap = new Set(selectedItemKeys.map((k) => String(k).trim()));
 
@@ -361,6 +472,8 @@ class ReleaseSyncService {
       ui_element: 0,
       ui_layout: 0,
       space: 0,
+      video: 0,
+      site_setting: 0,
     };
 
     // 4. Safe Atomic Sync into Target Production DB (web_schema) + Undo Log Capture
@@ -370,6 +483,74 @@ class ReleaseSyncService {
         const isSelected = selectedItemKeys.length === 0 || itemMap.has(key) || itemMap.has(String(item.id));
 
         if (!isSelected) continue;
+
+        if (item.type === 'site_setting') {
+          await this.ensureProdSettingsTable();
+          const [orgRows] = await pool.query(`SELECT id, org_code, ui_prefs FROM tb_board_organizations WHERE id = ? LIMIT 1`, [item.id]);
+          if (orgRows.length === 0) continue;
+          const orgRow = orgRows[0];
+          let prefs = {};
+          if (orgRow.ui_prefs) {
+            try {
+              prefs = typeof orgRow.ui_prefs === 'string' ? JSON.parse(orgRow.ui_prefs) : orgRow.ui_prefs;
+            } catch (_) {}
+          }
+          const branding = prefs.branding || prefs || {};
+          const priceMode = ['logged_in', 'hidden', 'all'].includes(branding.priceVisibility)
+            ? branding.priceVisibility
+            : 'logged_in';
+
+          let previousState = null;
+          let operationType = 'CREATE';
+          try {
+            const [prodSettingRows] = await prodPool.query(
+              `SELECT * FROM tb_web_settings WHERE setting_key = 'price_visibility' LIMIT 1`
+            );
+            if (prodSettingRows.length > 0) {
+              previousState = JSON.stringify(prodSettingRows[0]);
+              operationType = 'UPDATE';
+            }
+          } catch (_) {}
+
+          await pool.execute(
+            `INSERT INTO sync_revert_logs (batch_id, table_name, record_id, previous_state, previous_status, previous_is_active)
+             VALUES (?, 'tb_web_settings', ?, ?, 'ready_to_live', 1)`,
+            [batchId, item.id, previousState]
+          );
+
+          await pool.execute(
+            `INSERT INTO tb_cpanel_release_batch_items 
+             (batch_id, content_type, table_name, record_id, title, operation_type, source_version, payload_json, status)
+             VALUES (?, 'site_setting', 'tb_web_settings', ?, ?, ?, 1, ?, 'pending')`,
+            [batchId, item.id, item.name || 'Storefront Product Price Visibility', operationType, JSON.stringify({ setting_key: 'price_visibility', setting_value: priceMode })]
+          );
+
+          await prodPool.query(
+            `INSERT INTO tb_web_settings (setting_key, setting_value)
+             VALUES ('price_visibility', ?)
+             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = CURRENT_TIMESTAMP`,
+            [priceMode]
+          );
+
+          if (prefs.branding) {
+            prefs.branding.priceVisibilityPendingLive = false;
+          } else {
+            prefs.priceVisibilityPendingLive = false;
+          }
+          await pool.execute(
+            `UPDATE tb_board_organizations SET ui_prefs = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [JSON.stringify(prefs), item.id]
+          );
+
+          await pool.execute(
+            `UPDATE tb_cpanel_release_batch_items SET status = 'applied' WHERE batch_id = ? AND record_id = ? AND table_name = 'tb_web_settings'`,
+            [batchId, item.id]
+          );
+
+          syncedCount++;
+          syncedBreakdown.site_setting++;
+          continue;
+        }
 
         const tableName = this.getTargetTableName(item.type);
         if (!tableName) continue;
@@ -493,6 +674,23 @@ class ReleaseSyncService {
 
         for (const log of partialLogs) {
           try {
+            if (log.table_name === 'tb_web_settings') {
+              if (!log.previous_state) {
+                await prodPool.query(`DELETE FROM tb_web_settings WHERE setting_key = 'price_visibility'`);
+              } else {
+                const prev = typeof log.previous_state === 'string' ? JSON.parse(log.previous_state) : log.previous_state;
+                await this.restorePreviousState('tb_web_settings', log.record_id, prev);
+              }
+              try {
+                const [orgRows] = await pool.query(`SELECT ui_prefs FROM tb_board_organizations WHERE id = ? LIMIT 1`, [log.record_id]);
+                if (orgRows.length > 0 && orgRows[0].ui_prefs) {
+                  const prefs = typeof orgRows[0].ui_prefs === 'string' ? JSON.parse(orgRows[0].ui_prefs) : orgRows[0].ui_prefs;
+                  if (prefs.branding) prefs.branding.priceVisibilityPendingLive = true;
+                  await pool.execute(`UPDATE tb_board_organizations SET ui_prefs = ? WHERE id = ?`, [JSON.stringify(prefs), log.record_id]);
+                }
+              } catch (_) {}
+              continue;
+            }
             if (!log.previous_state) {
               // Delete newly inserted row from web_schema
               await prodPool.query(`DELETE FROM ${log.table_name} WHERE id = ?`, [log.record_id]);
@@ -653,7 +851,10 @@ class ReleaseSyncService {
 
       if (tableName === 'tb_pdt_categories') {
         const catType = (row.type === 'sub category' || row.type === 'sc') ? 'sc' : (row.type === 'sub sub category' || row.type === 's2c') ? 's2c' : 'cat';
-        const catDesc = row.description !== undefined && row.description !== null ? String(row.description) : null;
+        const catDesc = row.description !== undefined && row.description !== null ? String(row.description) : '';
+        const catCatalogId = (row.catalog_id !== undefined && row.catalog_id !== null && /^\d+$/.test(String(row.catalog_id).trim()))
+          ? Number(String(row.catalog_id).trim())
+          : null;
 
         await prodPool.query(
           `INSERT INTO tb_pdt_categories (id, org_code, type, parent_id, category, description, img, banner_img, catalog_id, url_slug, sort_order, status, content_version, synced_at)
@@ -672,11 +873,11 @@ class ReleaseSyncService {
              status = VALUES(status),
              content_version = VALUES(content_version),
              synced_at = CURRENT_TIMESTAMP`,
-          [row.id, recordOrg, catType, row.parent_id || 0, row.category, catDesc, row.img || null, row.banner_img || null, row.catalog_id || null, row.url_slug || null, row.sort_order || row.id, prodStatus, row.content_version || 1]
+          [row.id, recordOrg, catType, row.parent_id || 0, row.category, catDesc, row.img || null, row.banner_img || null, catCatalogId, row.url_slug || null, row.sort_order || row.id, prodStatus, row.content_version || 1]
         );
       } else if (tableName === 'tb_pdt_sub_categories') {
         if (row.cat_id) {
-          await this.ensureCategoryInProduction(row.cat_id, orgCode);
+          await this.ensureCategoryInProduction(row.cat_id, recordOrg);
         }
 
         await prodPool.query(
@@ -693,10 +894,10 @@ class ReleaseSyncService {
         );
       } else if (tableName === 'tb_pdt_products') {
         if (row.parent_id) {
-          await this.ensureCategoryInProduction(row.parent_id, orgCode);
+          await this.ensureCategoryInProduction(row.parent_id, recordOrg);
         }
         if (row.sub_id) {
-          await this.ensureSubcategoryInProduction(row.sub_id, orgCode);
+          await this.ensureSubcategoryInProduction(row.sub_id, recordOrg);
         }
 
         await prodPool.query(
@@ -719,11 +920,11 @@ class ReleaseSyncService {
              synced_at = CURRENT_TIMESTAMP`,
           [
             row.id,
-            orgCode,
+            recordOrg,
             row.parent_id || 0,
             row.sub_id || null,
-            row.pdt_code,
-            row.product,
+            row.pdt_code || `PRD-${row.id}`,
+            row.product || '',
             safeSqlJson(row.primary_img),
             row.brand || null,
             row.default_colour || null,
@@ -763,7 +964,7 @@ class ReleaseSyncService {
               info.id,
               info.pdt_id,
               info.desc || null,
-              info.price || 0,
+              info.price ?? 0,
               ensureValidJsonOrNull(info.features),
               ensureValidJsonOrNull(info.specs),
               ensureValidJsonOrNull(info.addl_features),
@@ -774,15 +975,15 @@ class ReleaseSyncService {
               ensureValidJsonOrNull(info.related_pdts, true),
               info.brand || row.brand || null,
               info.default_colour || row.default_colour || null,
-              safeSqlJson(info.colours || row.colours),
-              safeSqlJson(info.kits),
+              ensureValidJsonOrNull(info.colours || row.colours, true),
+              ensureValidJsonOrNull(info.kits, true),
               info.content_version || 1,
             ]
           );
         }
       } else if (tableName === 'tb_pdt_variants') {
         if (row.pdt_id) {
-          await this.ensureProductInProduction(row.pdt_id, orgCode);
+          await this.ensureProductInProduction(row.pdt_id, recordOrg);
         }
 
         await prodPool.query(
@@ -806,11 +1007,11 @@ class ReleaseSyncService {
           [
             row.id,
             row.pdt_id,
-            row.var_code,
-            row.name,
+            row.var_code || `VAR-${row.id}`,
+            row.name || '',
             row.colour || null,
-            row.price || 0,
-            row.discount || 0,
+            row.price ?? 0,
+            row.discount ?? 0,
             row.sku || '',
             safeSqlJson(row.primary_img),
             safeSqlJson(row.imgs),
@@ -821,6 +1022,9 @@ class ReleaseSyncService {
           ]
         );
       } else if (tableName === 'tb_web_blogs') {
+        const blogDesc = row.description !== undefined && row.description !== null
+          ? String(row.description).slice(0, 500)
+          : null;
         await prodPool.query(
           `INSERT INTO tb_web_blogs (id, org_code, highlighter, title, description, written_by, status, content_version, created_at, synced_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -832,7 +1036,7 @@ class ReleaseSyncService {
              status = VALUES(status),
              content_version = VALUES(content_version),
              synced_at = CURRENT_TIMESTAMP`,
-          [row.id, orgCode, row.highlighter || null, row.title, row.description || null, row.written_by || null, prodStatus, row.content_version || 1, row.created_at || new Date()]
+          [row.id, recordOrg, row.highlighter || null, row.title || '', blogDesc, row.written_by || null, prodStatus, row.content_version || 1, row.created_at || new Date()]
         );
 
         // Also sync blog content if exists
@@ -877,8 +1081,8 @@ class ReleaseSyncService {
              synced_at = CURRENT_TIMESTAMP`,
           [
             row.id,
-            orgCode,
-            row.title,
+            recordOrg,
+            row.title || '',
             row.department || null,
             row.location || null,
             row.employment_type || null,
@@ -890,47 +1094,90 @@ class ReleaseSyncService {
           ]
         );
       } else if (tableName === 'tb_web_catalogs') {
-        await prodPool.query(
-          `INSERT INTO tb_web_catalogs (id, org_code, name, category, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-           ON DUPLICATE KEY UPDATE 
-             name = VALUES(name),
-             category = VALUES(category),
-             file_url = VALUES(file_url),
-             file_url_priced = VALUES(file_url_priced),
-             thumbnail_img = VALUES(thumbnail_img),
-             publish_year = VALUES(publish_year),
-             product_page_thumbnail = VALUES(product_page_thumbnail),
-             page_name = VALUES(page_name),
-             image_1 = VALUES(image_1),
-             image_2 = VALUES(image_2),
-             page_groups = VALUES(page_groups),
-             status = VALUES(status),
-             content_version = VALUES(content_version),
-             synced_at = CURRENT_TIMESTAMP`,
-          [
-            row.id,
-            orgCode,
-            row.name,
-            row.category || null,
-            row.file_url,
-            row.file_url_priced || null,
-            safeSqlJson(row.thumbnail_img),
-            row.publish_year || null,
-            safeSqlJson(row.product_page_thumbnail),
-            row.page_name || null,
-            safeSqlJson(row.image_1),
-            safeSqlJson(row.image_2),
-            safeSqlJson(row.page_groups),
-            prodStatus,
-            row.content_version || 1,
-          ]
-        );
+        const hasPricedCol = await this.ensureProdCatalogsColumns();
+        if (hasPricedCol) {
+          await prodPool.query(
+            `INSERT INTO tb_web_catalogs (id, org_code, name, category, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE 
+               org_code = VALUES(org_code),
+               name = VALUES(name),
+               category = VALUES(category),
+               file_url = VALUES(file_url),
+               file_url_priced = VALUES(file_url_priced),
+               thumbnail_img = VALUES(thumbnail_img),
+               publish_year = VALUES(publish_year),
+               product_page_thumbnail = VALUES(product_page_thumbnail),
+               page_name = VALUES(page_name),
+               image_1 = VALUES(image_1),
+               image_2 = VALUES(image_2),
+               page_groups = VALUES(page_groups),
+               status = VALUES(status),
+               content_version = VALUES(content_version),
+               synced_at = CURRENT_TIMESTAMP`,
+            [
+              row.id,
+              recordOrg,
+              row.name || '',
+              row.category || null,
+              row.file_url || '',
+              row.file_url_priced || null,
+              safeSqlJson(row.thumbnail_img),
+              row.publish_year || null,
+              safeSqlJson(row.product_page_thumbnail),
+              row.page_name || null,
+              safeSqlJson(row.image_1),
+              safeSqlJson(row.image_2),
+              safeSqlJson(row.page_groups),
+              prodStatus,
+              row.content_version || 1,
+            ]
+          );
+        } else {
+          await prodPool.query(
+            `INSERT INTO tb_web_catalogs (id, org_code, name, category, file_url, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE 
+               org_code = VALUES(org_code),
+               name = VALUES(name),
+               category = VALUES(category),
+               file_url = VALUES(file_url),
+               thumbnail_img = VALUES(thumbnail_img),
+               publish_year = VALUES(publish_year),
+               product_page_thumbnail = VALUES(product_page_thumbnail),
+               page_name = VALUES(page_name),
+               image_1 = VALUES(image_1),
+               image_2 = VALUES(image_2),
+               page_groups = VALUES(page_groups),
+               status = VALUES(status),
+               content_version = VALUES(content_version),
+               synced_at = CURRENT_TIMESTAMP`,
+            [
+              row.id,
+              recordOrg,
+              row.name || '',
+              row.category || null,
+              row.file_url || '',
+              safeSqlJson(row.thumbnail_img),
+              row.publish_year || null,
+              safeSqlJson(row.product_page_thumbnail),
+              row.page_name || null,
+              safeSqlJson(row.image_1),
+              safeSqlJson(row.image_2),
+              safeSqlJson(row.page_groups),
+              prodStatus,
+              row.content_version || 1,
+            ]
+          );
+        }
       } else if (tableName === 'tb_web_seo') {
         await prodPool.query(
-          `INSERT INTO tb_web_seo (id, org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, content_version, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          `INSERT INTO tb_web_seo (id, org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, schema_type, status, view, is_page_seo, content_version, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
+             org_code = VALUES(org_code),
+             route_id = VALUES(route_id),
+             route_ext = VALUES(route_ext),
              title = VALUES(title),
              description = VALUES(description),
              focus_keywords = VALUES(focus_keywords),
@@ -938,20 +1185,36 @@ class ReleaseSyncService {
              img = VALUES(img),
              img_alt = VALUES(img_alt),
              related_products = VALUES(related_products),
+             robot = VALUES(robot),
+             canonical_url = VALUES(canonical_url),
+             og_title = VALUES(og_title),
+             og_description = VALUES(og_description),
+             schema_type = VALUES(schema_type),
+             status = VALUES(status),
+             view = VALUES(view),
+             is_page_seo = VALUES(is_page_seo),
              content_version = VALUES(content_version),
              synced_at = CURRENT_TIMESTAMP`,
           [
             row.id,
-            orgCode,
+            recordOrg,
             row.route_id || 1,
             row.route_ext || null,
-            row.title,
+            row.title || '',
             safeSqlJson(row.description),
             safeSqlJson(row.focus_keywords),
             safeSqlJson(row.keywords),
             safeSqlJson(row.img),
             row.img_alt || null,
             safeSqlJson(row.related_products),
+            row.robot || 'index, follow',
+            row.canonical_url || null,
+            row.og_title || null,
+            row.og_description || null,
+            row.schema_type || null,
+            prodStatus,
+            row.view || 'view',
+            row.is_page_seo ?? 1,
             row.content_version || 1,
           ]
         );
@@ -969,11 +1232,11 @@ class ReleaseSyncService {
              status = VALUES(status),
              content_version = VALUES(content_version),
              published_at = CURRENT_TIMESTAMP`,
-          [row.id, orgCode, row.feed_type || 'announcement', row.ref_table || 'tb_ui_element', row.ref_id || 0, row.title, safeSqlJson(row.summary), safeSqlJson(row.img), prodStatus, row.content_version || 1, row.created_at || new Date()]
+          [row.id, recordOrg, row.feed_type || 'announcement', row.ref_table || 'tb_ui_element', row.ref_id || 0, row.title || '', safeSqlJson(row.summary), safeSqlJson(row.img), prodStatus, row.content_version || 1, row.created_at || new Date()]
         );
       } else if (tableName === 'tb_ui_component_content' || type === 'ui_layout') {
         const [contentRows] = await pool.query(
-          `SELECT cnt.*, pc.page_route_id, pc.component_id, pc.active_template_id, c.component_key, c.label as comp_label, t.template_key, t.label as tmpl_label, t.schema_json
+          `SELECT cnt.*, pc.page_route_id, pc.component_id, pc.active_template_id, COALESCE(pc.sort_order, 0) as pc_sort_order, c.component_key, c.label as comp_label, t.template_key, t.label as tmpl_label, t.schema_json
            FROM tb_ui_component_content cnt
            JOIN tb_ui_page_components pc ON cnt.page_component_id = pc.id
            JOIN tb_ui_components c ON pc.component_id = c.id
@@ -984,19 +1247,21 @@ class ReleaseSyncService {
 
         if (contentRows.length > 0) {
           const item = contentRows[0];
-          const schemaStr = item.schema_json ? (typeof item.schema_json === 'object' ? JSON.stringify(item.schema_json) : item.schema_json) : null;
-          await prodPool.query(
-            `INSERT INTO tb_ui_templates (id, component_id, template_key, label, schema_json, status, synced_at)
-             VALUES (?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
-             ON DUPLICATE KEY UPDATE component_id = VALUES(component_id), template_key = VALUES(template_key), label = VALUES(label), schema_json = VALUES(schema_json), synced_at = CURRENT_TIMESTAMP`,
-            [item.template_id, item.component_id, item.template_key, item.tmpl_label, schemaStr]
-          );
+          const schemaStr = item.schema_json ? (typeof item.schema_json === 'object' ? JSON.stringify(item.schema_json) : item.schema_json) : '{}';
+          if (item.template_id) {
+            await prodPool.query(
+              `INSERT INTO tb_ui_templates (id, component_id, template_key, label, schema_json, status, synced_at)
+               VALUES (?, ?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
+               ON DUPLICATE KEY UPDATE component_id = VALUES(component_id), template_key = VALUES(template_key), label = VALUES(label), schema_json = VALUES(schema_json), synced_at = CURRENT_TIMESTAMP`,
+              [item.template_id, item.component_id, item.template_key || '', item.tmpl_label || '', schemaStr]
+            );
+          }
 
           await prodPool.query(
             `INSERT INTO tb_ui_components (id, component_key, label, page_route_id, status, synced_at)
              VALUES (?, ?, ?, ?, 'active', CURRENT_TIMESTAMP)
              ON DUPLICATE KEY UPDATE component_key = VALUES(component_key), label = VALUES(label), page_route_id = VALUES(page_route_id), synced_at = CURRENT_TIMESTAMP`,
-            [item.component_id, item.component_key, item.comp_label, item.page_route_id]
+            [item.component_id, item.component_key, item.comp_label || '', item.page_route_id]
           );
 
           const [existPc] = await prodPool.query(
@@ -1007,15 +1272,15 @@ class ReleaseSyncService {
           if (existPc.length === 0) {
             const [insPc] = await prodPool.query(
               `INSERT INTO tb_ui_page_components (id, org_code, page_route_id, component_id, active_template_id, sort_order, status, content_version, synced_at)
-               VALUES (?, ?, ?, ?, ?, 0, 'live', ?, CURRENT_TIMESTAMP)`,
-              [item.page_component_id, recordOrg, item.page_route_id, item.component_id, item.template_id, item.content_version || 1]
+               VALUES (?, ?, ?, ?, ?, ?, 'live', ?, CURRENT_TIMESTAMP)`,
+              [item.page_component_id, recordOrg, item.page_route_id, item.component_id, item.template_id || item.active_template_id, item.pc_sort_order || 0, item.content_version || 1]
             );
             prodPcId = insPc.insertId || item.page_component_id;
           } else {
             prodPcId = existPc[0].id;
             await prodPool.query(
-              `UPDATE tb_ui_page_components SET active_template_id = ?, status = 'live', synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
-              [item.template_id, prodPcId]
+              `UPDATE tb_ui_page_components SET active_template_id = ?, sort_order = ?, status = 'live', synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
+              [item.template_id || item.active_template_id, item.pc_sort_order || 0, prodPcId]
             );
           }
 
@@ -1024,12 +1289,12 @@ class ReleaseSyncService {
             [prodPcId]
           );
 
-          const contentStr = typeof item.content_json === 'object' ? JSON.stringify(item.content_json) : item.content_json;
+          const contentStr = typeof item.content_json === 'object' ? JSON.stringify(item.content_json) : (item.content_json || '{}');
           await prodPool.query(
             `INSERT INTO tb_ui_component_content (id, org_code, page_component_id, template_id, content_json, content_version, status, synced_at)
              VALUES (?, ?, ?, ?, ?, ?, 'live', CURRENT_TIMESTAMP)
              ON DUPLICATE KEY UPDATE org_code = VALUES(org_code), page_component_id = VALUES(page_component_id), template_id = VALUES(template_id), content_json = VALUES(content_json), status = 'live', synced_at = CURRENT_TIMESTAMP`,
-            [item.id, recordOrg, prodPcId, item.template_id, contentStr, item.content_version || 1]
+            [item.id, recordOrg, prodPcId, item.template_id || item.active_template_id, contentStr, item.content_version || 1]
           );
 
           await pool.query(
@@ -1060,9 +1325,9 @@ class ReleaseSyncService {
           [
             row.id,
             recordOrg,
-            row.title,
+            row.title || '',
             safeSqlJson(row.description),
-            row.image_url,
+            row.image_url || '',
             spaceProdStatus,
             row.view || 'view',
             row.sort_order || 0,
@@ -1097,6 +1362,51 @@ class ReleaseSyncService {
             ]
           );
         }
+      } else if (tableName === 'tb_web_videos' || type === 'video' || type === 'videos') {
+        await prodPool.query(
+          `INSERT INTO tb_web_videos (id, org_code, title, subtitle, category, sub_category, year, duration, description, thumbnail_img, video_url, featured_type, featured_tag, view, status, sort_order, content_version, created_by, created_by_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON DUPLICATE KEY UPDATE
+             org_code = VALUES(org_code),
+             title = VALUES(title),
+             subtitle = VALUES(subtitle),
+             category = VALUES(category),
+             sub_category = VALUES(sub_category),
+             year = VALUES(year),
+             duration = VALUES(duration),
+             description = VALUES(description),
+             thumbnail_img = VALUES(thumbnail_img),
+             video_url = VALUES(video_url),
+             featured_type = VALUES(featured_type),
+             featured_tag = VALUES(featured_tag),
+             view = VALUES(view),
+             status = VALUES(status),
+             sort_order = VALUES(sort_order),
+             content_version = VALUES(content_version),
+             updated_at = CURRENT_TIMESTAMP`,
+          [
+            row.id,
+            recordOrg,
+            row.title,
+            row.subtitle || null,
+            row.category || 'products',
+            row.sub_category || null,
+            row.year || null,
+            row.duration || null,
+            row.description || null,
+            row.thumbnail_img || null,
+            row.video_url || '',
+            row.featured_type || 'none',
+            row.featured_tag || null,
+            row.view || 'view',
+            spaceProdStatus,
+            row.sort_order || 0,
+            row.content_version || 1,
+            row.created_by || 0,
+            row.created_by_name || null,
+            row.created_at || new Date(),
+          ]
+        );
       }
     } catch (upsertErr) {
       console.error(`[ReleaseSyncService.upsertToProduction] Failed upserting to ${tableName}:`, upsertErr.message);
@@ -1146,6 +1456,25 @@ class ReleaseSyncService {
       } catch (e) { }
 
       for (const log of undoLogs) {
+        if (log.table_name === 'tb_web_settings') {
+          if (!log.previous_state) {
+            await prodPool.query(`DELETE FROM tb_web_settings WHERE setting_key = 'price_visibility'`);
+          } else {
+            const prev = typeof log.previous_state === 'string' ? JSON.parse(log.previous_state) : log.previous_state;
+            await this.restorePreviousState('tb_web_settings', log.record_id, prev);
+          }
+          try {
+            const [orgRows] = await pool.query(`SELECT ui_prefs FROM tb_board_organizations WHERE id = ? LIMIT 1`, [log.record_id]);
+            if (orgRows.length > 0 && orgRows[0].ui_prefs) {
+              const prefs = typeof orgRows[0].ui_prefs === 'string' ? JSON.parse(orgRows[0].ui_prefs) : orgRows[0].ui_prefs;
+              if (prefs.branding) prefs.branding.priceVisibilityPendingLive = true;
+              await pool.execute(`UPDATE tb_board_organizations SET ui_prefs = ? WHERE id = ?`, [JSON.stringify(prefs), log.record_id]);
+            }
+          } catch (_) {}
+          revertedActions.push(log);
+          restoredCount++;
+          continue;
+        }
         if (!log.previous_state) {
           // Record was newly inserted/created during Go Live -> DELETE from web_schema
           await prodPool.query(`DELETE FROM ${log.table_name} WHERE id = ?`, [log.record_id]);
@@ -1271,7 +1600,7 @@ class ReleaseSyncService {
     try {
       if (tableName === 'tb_pdt_categories') {
         const catType = (prev.type === 'sub category' || prev.type === 'sc') ? 'sc' : (prev.type === 'sub sub category' || prev.type === 's2c') ? 's2c' : 'cat';
-        const prevDesc = prev.description !== undefined && prev.description !== null ? String(prev.description) : null;
+        const prevDesc = prev.description !== undefined && prev.description !== null ? String(prev.description) : '';
         await prodPool.query(
           `UPDATE tb_pdt_categories SET org_code = ?, type = ?, parent_id = ?, category = ?, description = ?, img = ?, status = ?, content_version = ? WHERE id = ?`,
           [prev.org_code, catType, prev.parent_id || 0, prev.category, prevDesc, prev.img || null, prev.status || 'live', prev.content_version || 1, recordId]
@@ -1337,8 +1666,8 @@ class ReleaseSyncService {
         );
       } else if (tableName === 'tb_web_seo') {
         await prodPool.query(
-          `UPDATE tb_web_seo SET org_code = ?, route_id = ?, route_ext = ?, title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, content_version = ? WHERE id = ?`,
-          [prev.org_code, prev.route_id || 1, prev.route_ext || null, prev.title, safeSqlJson(prev.description), safeSqlJson(prev.focus_keywords), safeSqlJson(prev.keywords), safeSqlJson(prev.img), prev.img_alt || null, safeSqlJson(prev.related_products), prev.content_version || 1, recordId]
+          `UPDATE tb_web_seo SET org_code = ?, route_id = ?, route_ext = ?, title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = ?, og_title = ?, og_description = ?, schema_type = ?, status = ?, view = ?, is_page_seo = ?, content_version = ? WHERE id = ?`,
+          [prev.org_code, prev.route_id || 1, prev.route_ext || null, prev.title, safeSqlJson(prev.description), safeSqlJson(prev.focus_keywords), safeSqlJson(prev.keywords), safeSqlJson(prev.img), prev.img_alt || null, safeSqlJson(prev.related_products), prev.robot || 'index, follow', prev.canonical_url || null, prev.og_title || null, prev.og_description || null, prev.schema_type || null, prev.status || 'live', prev.view || 'view', prev.is_page_seo ?? 1, prev.content_version || 1, recordId]
         );
       } else if (tableName === 'tb_web_feed') {
         await prodPool.query(
@@ -1349,6 +1678,24 @@ class ReleaseSyncService {
         await prodPool.query(
           `UPDATE tb_web_spaces SET org_code = ?, title = ?, description = ?, image_url = ?, status = ?, view = ?, sort_order = ?, content_version = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [prev.org_code, prev.title, safeSqlJson(prev.description), prev.image_url, prev.status || 'live', prev.view || 'view', prev.sort_order || 0, prev.content_version || 1, recordId]
+        );
+      } else if (tableName === 'tb_web_videos') {
+        await prodPool.query(
+          `UPDATE tb_web_videos SET org_code = ?, title = ?, subtitle = ?, category = ?, sub_category = ?, year = ?, duration = ?, description = ?, thumbnail_img = ?, video_url = ?, featured_type = ?, featured_tag = ?, view = ?, status = ?, sort_order = ?, content_version = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [prev.org_code, prev.title, prev.subtitle || null, prev.category || 'products', prev.sub_category || null, prev.year || null, prev.duration || null, prev.description || null, prev.thumbnail_img || null, prev.video_url || '', prev.featured_type || 'none', prev.featured_tag || null, prev.view || 'view', prev.status || 'live', prev.sort_order || 0, prev.content_version || 1, recordId]
+        );
+      } else if (tableName === 'tb_ui_component_content') {
+        const contentStr = typeof prev.content_json === 'object' ? JSON.stringify(prev.content_json) : (prev.content_json || '{}');
+        await prodPool.query(
+          `UPDATE tb_ui_component_content SET org_code = ?, page_component_id = ?, template_id = ?, content_json = ?, status = ?, content_version = ?, synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [prev.org_code, prev.page_component_id, prev.template_id, contentStr, prev.status || 'live', prev.content_version || 1, recordId]
+        );
+      } else if (tableName === 'tb_web_settings') {
+        await prodPool.query(
+          `INSERT INTO tb_web_settings (setting_key, setting_value)
+           VALUES (?, ?)
+           ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = CURRENT_TIMESTAMP`,
+          [prev.setting_key || 'price_visibility', prev.setting_value || 'logged_in']
         );
       }
     } catch (e) {

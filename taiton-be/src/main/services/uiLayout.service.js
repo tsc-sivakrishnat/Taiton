@@ -24,10 +24,10 @@ class UiLayoutService {
     }
 
     const components = await uiLayoutQueries.getComponentsByPageRouteId(page.id);
-    // Exclude static 5 pillar bar on home page, but keep all manageable components
+    // Exclude static sections (5 pillars bar and Solutions / Application Areas) from cPanel management
     const manageableComponents = components.filter((c) => {
       const k = String(c.component_key || c.label || '').toLowerCase().trim();
-      return k !== 'pillars' && k !== '5 pillars bar';
+      return k !== 'pillars' && k !== '5 pillars bar' && !k.includes('solution');
     });
 
     return {

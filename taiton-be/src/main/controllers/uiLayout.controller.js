@@ -254,6 +254,67 @@ class UiLayoutController {
     }
   }
 
+  // GET /cpanel-api/ui-layouts/testimonials
+  async getTestimonials(req, res) {
+    try {
+      const { pool } = require('../../resources/connection');
+      const orgCode = getOrgCode(req);
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, name, location, designation, description, image, sort_order, status, created_at
+         FROM tb_web_testimonials
+         WHERE status != 'deleted'
+           AND (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
+         ORDER BY sort_order ASC, id DESC`,
+        [orgCode, orgCode]
+      );
+      return res.status(200).json({ success: true, testimonials: rows, items: rows });
+    } catch (error) {
+      if (error.code === 'ER_NO_SUCH_TABLE') {
+        return res.status(200).json({ success: true, testimonials: [], items: [] });
+      }
+      console.error('[UiLayoutController.getTestimonials] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to load testimonials', error: error.message });
+    }
+  }
+
+  // POST /cpanel-api/ui-layouts/testimonials
+  async createTestimonial(req, res) {
+    try {
+      const { pool } = require('../../resources/connection');
+      const orgCode = getOrgCode(req);
+      const name = String(req.body?.name || '').trim();
+      const location = req.body?.location ? String(req.body.location).trim() : null;
+      const designation = req.body?.designation ? String(req.body.designation).trim() : null;
+      const description = String(req.body?.description || req.body?.quote || '').trim();
+      const image = req.body?.image ? String(req.body.image).trim() : null;
+      if (!name || !description) {
+        return res.status(400).json({ success: false, message: 'Client name and description are required.' });
+      }
+      const [result] = await pool.execute(
+        `INSERT INTO tb_web_testimonials (org_code, name, location, designation, description, image, status)
+         VALUES (?, ?, ?, ?, ?, ?, 'active')`,
+        [orgCode, name, location, designation, description, image]
+      );
+      const [rows] = await pool.execute(`SELECT * FROM tb_web_testimonials WHERE id = ?`, [result.insertId]);
+      return res.status(201).json({ success: true, testimonial: rows[0] });
+    } catch (error) {
+      console.error('[UiLayoutController.createTestimonial] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to save testimonial', error: error.message });
+    }
+  }
+
+  // DELETE /cpanel-api/ui-layouts/testimonials/:id
+  async deleteTestimonial(req, res) {
+    try {
+      const { pool } = require('../../resources/connection');
+      await pool.execute(`UPDATE tb_web_testimonials SET status = 'deleted' WHERE id = ?`, [req.params.id]);
+      return res.status(200).json({ success: true, message: 'Testimonial deleted' });
+    } catch (error) {
+      console.error('[UiLayoutController.deleteTestimonial] Error:', error);
+      return res.status(500).json({ success: false, message: 'Failed to delete testimonial', error: error.message });
+    }
+  }
+
   // GET /cpanel-api/public/ui-layouts/page/:pageSlug
   // (Also accessible via /api/public/ui-layouts/page/:pageSlug)
   async getPublishedPageConfig(req, res) {

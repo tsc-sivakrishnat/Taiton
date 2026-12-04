@@ -1,9 +1,39 @@
-const { pool } = require('../../resources/connection');
+const { pool, prodPool } = require('../../resources/connection');
+
+const VALID_PRICE_MODES = ['logged_in', 'hidden', 'all'];
 
 class BrandingController {
+  async ensureWebSettingsTable() {
+    try {
+      await prodPool.query(`
+        CREATE TABLE IF NOT EXISTS tb_web_settings (
+          setting_key varchar(100) NOT NULL,
+          setting_value text DEFAULT NULL,
+          updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (setting_key)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+    } catch (e) {
+      console.warn('[BrandingController.ensureWebSettingsTable] Warning:', e.message);
+    }
+  }
+
   // Helper to load branding for org
   async loadBrandingForOrg(orgCode) {
     const cleanOrg = orgCode ? String(orgCode).trim() : 'taiton';
+    let livePriceVisibility = null;
+    try {
+      await this.ensureWebSettingsTable();
+      const [sRows] = await prodPool.query(
+        `SELECT setting_value FROM tb_web_settings WHERE setting_key = 'price_visibility' LIMIT 1`
+      );
+      if (sRows.length > 0 && VALID_PRICE_MODES.includes(sRows[0].setting_value)) {
+        livePriceVisibility = sRows[0].setting_value;
+      }
+    } catch (_) {}
+
+    const fallbackPriceVisibility = livePriceVisibility || 'logged_in';
+
     try {
       const [rows] = await pool.execute(
         `SELECT org_code, org_name, ui_prefs FROM tb_board_organizations WHERE LOWER(org_code) = LOWER(?) LIMIT 1`,
@@ -16,6 +46,9 @@ class BrandingController {
           logoUrlCollapsed: '',
           logoProfile: 'horizontal',
           primaryColor: '#3b82f6',
+          priceVisibility: fallbackPriceVisibility,
+          livePriceVisibility: fallbackPriceVisibility,
+          priceVisibilityPendingLive: false,
         };
       }
       const org = rows[0];
@@ -26,6 +59,13 @@ class BrandingController {
         } catch (e) {}
       }
       const branding = prefs.branding || prefs || {};
+      const configuredPriceVisibility = VALID_PRICE_MODES.includes(branding.priceVisibility)
+        ? branding.priceVisibility
+        : fallbackPriceVisibility;
+      const isPendingLive =
+        Boolean(branding.priceVisibilityPendingLive) ||
+        configuredPriceVisibility !== (livePriceVisibility || 'logged_in');
+
       return {
         appName: branding.appName || org.org_name || cleanOrg.toUpperCase(),
         logoUrl: branding.logoUrl || '',
@@ -33,6 +73,9 @@ class BrandingController {
         logoProfile: branding.logoProfile || 'horizontal',
         primaryColor: branding.primaryColor || '#3b82f6',
         theme: branding.theme || null,
+        priceVisibility: configuredPriceVisibility,
+        livePriceVisibility: fallbackPriceVisibility,
+        priceVisibilityPendingLive: isPendingLive,
       };
     } catch (err) {
       console.error('[loadBrandingForOrg] Error:', err.message);
@@ -42,6 +85,9 @@ class BrandingController {
         logoUrlCollapsed: '',
         logoProfile: 'horizontal',
         primaryColor: '#3b82f6',
+        priceVisibility: fallbackPriceVisibility,
+        livePriceVisibility: fallbackPriceVisibility,
+        priceVisibilityPendingLive: false,
       };
     }
   }
@@ -122,9 +168,18 @@ class BrandingController {
   async updateOrgBranding(req, res) {
     try {
       const orgCode = req.user?.org_code || req.query.org_code || 'taiton';
-      const { appName, logoUrl, logoUrlCollapsed, logoProfile, primaryColor, theme } = req.body || {};
+      const { appName, logoUrl, logoUrlCollapsed, logoProfile, primaryColor, theme, priceVisibility } = req.body || {};
 
       const currentBranding = await this.loadBrandingForOrg(orgCode);
+      const nextPriceVisibility = VALID_PRICE_MODES.includes(priceVisibility)
+        ? priceVisibility
+        : currentBranding.priceVisibility;
+      const isPriceUpdate = priceVisibility !== undefined && VALID_PRICE_MODES.includes(priceVisibility);
+      const nextPendingLive = isPriceUpdate
+        ? nextPriceVisibility !== (currentBranding.livePriceVisibility || 'logged_in') ||
+          Boolean(currentBranding.priceVisibilityPendingLive)
+        : Boolean(currentBranding.priceVisibilityPendingLive);
+
       const updatedBranding = {
         ...currentBranding,
         ...(appName !== undefined && { appName: String(appName).trim() }),
@@ -133,6 +188,10 @@ class BrandingController {
         ...(logoProfile !== undefined && { logoProfile }),
         ...(primaryColor !== undefined && { primaryColor }),
         ...(theme !== undefined && { theme }),
+        ...(isPriceUpdate && {
+          priceVisibility: nextPriceVisibility,
+          priceVisibilityPendingLive: nextPriceVisibility !== (currentBranding.livePriceVisibility || 'logged_in') ? true : false,
+        }),
       };
 
       const [existingRows] = await pool.execute(
@@ -148,9 +207,14 @@ class BrandingController {
       prefs.branding = updatedBranding;
 
       await pool.execute(
-        `UPDATE tb_board_organizations SET ui_prefs = ? WHERE LOWER(org_code) = LOWER(?)`,
+        `UPDATE tb_board_organizations SET ui_prefs = ?, updated_at = CURRENT_TIMESTAMP WHERE LOWER(org_code) = LOWER(?)`,
         [JSON.stringify(prefs), orgCode]
       );
+
+      // Keep updatedBranding.priceVisibilityPendingLive synced with return value
+      updatedBranding.priceVisibilityPendingLive = isPriceUpdate
+        ? nextPriceVisibility !== (currentBranding.livePriceVisibility || 'logged_in')
+        : nextPendingLive;
 
       return res.status(200).json({
         success: true,

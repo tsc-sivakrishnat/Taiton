@@ -191,6 +191,35 @@ async function ensureSchema() {
     `);
 
     await connection.query(`
+      CREATE TABLE IF NOT EXISTS tb_web_videos (
+        id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+        org_code varchar(40) NOT NULL DEFAULT 'taiton',
+        title varchar(255) NOT NULL,
+        subtitle varchar(500) DEFAULT NULL,
+        category varchar(100) NOT NULL DEFAULT 'products',
+        sub_category varchar(160) DEFAULT NULL,
+        year varchar(20) DEFAULT NULL,
+        duration varchar(30) DEFAULT NULL,
+        description text DEFAULT NULL,
+        thumbnail_img varchar(500) DEFAULT NULL,
+        video_url varchar(1000) NOT NULL,
+        featured_type enum('none','main','sub') NOT NULL DEFAULT 'none',
+        featured_tag varchar(80) DEFAULT NULL,
+        view enum('view','hide') NOT NULL DEFAULT 'view',
+        status enum('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','archived','deleted') NOT NULL DEFAULT 'draft',
+        sort_order int(11) NOT NULL DEFAULT 0,
+        content_version int(11) NOT NULL DEFAULT 1,
+        created_by bigint(20) unsigned DEFAULT 0,
+        created_by_name varchar(160) DEFAULT NULL,
+        created_at timestamp NOT NULL DEFAULT current_timestamp(),
+        updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+        PRIMARY KEY (id),
+        KEY ix_videos_org_status (org_code, status),
+        KEY ix_videos_category (category)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    await connection.query(`
       CREATE TABLE IF NOT EXISTS tb_web_spaces (
         id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
         org_code varchar(40) NOT NULL DEFAULT 'taiton',
@@ -469,6 +498,7 @@ async function ensureSchema() {
       try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN request_type VARCHAR(50) DEFAULT 'inquiry' AFTER org_code`); } catch (e) { }
       try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN resume_url VARCHAR(500) NULL AFTER message`); } catch (e) { }
       try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN status VARCHAR(50) DEFAULT 'new' AFTER resume_url`); } catch (e) { }
+      try { await connection.query(`ALTER TABLE tb_web_contact ADD COLUMN metadata_json LONGTEXT NULL AFTER message`); } catch (e) { }
     } catch (e) { }
 
     try { await connection.query(`ALTER TABLE tb_pdt_variants ADD COLUMN org_code varchar(40) DEFAULT 'taiton' AFTER id`); } catch (e) { }
@@ -590,6 +620,7 @@ async function ensureSchema() {
         { name: 'tb_web_careers', type: 'career', titleCol: 'title' },
         { name: 'tb_web_catalogs', type: 'catalog', titleCol: 'name' },
         { name: 'tb_web_spaces', type: 'explore_space', titleCol: 'title' },
+        { name: 'tb_web_videos', type: 'video', titleCol: 'title' },
       ];
 
       for (const t of tablesToSync) {
@@ -698,8 +729,96 @@ async function ensureSchema() {
         await connection.query(`INSERT INTO tb_config_routes (type, page, route, status) VALUES ('cpanel', 'UI Layouts', '/app/ui-layouts', 'active')`);
       }
 
+      // Ensure Video icon in tb_config_icons and /app/videos + /videos routes + nav item
+      try {
+        const [vidIconRows] = await connection.query(`SELECT id FROM tb_config_icons WHERE LOWER(code) = 'video' LIMIT 1`);
+        let vidIconId = vidIconRows[0]?.id;
+        if (!vidIconId) {
+          const [insIcon] = await connection.query(`INSERT INTO tb_config_icons (label, code, status) VALUES ('Videos', 'Video', 'active')`);
+          vidIconId = insIcon.insertId;
+        }
+
+        const [vidCpanelRoute] = await connection.query(`SELECT id FROM tb_config_routes WHERE route = '/app/videos' LIMIT 1`);
+        let vidRouteId = vidCpanelRoute[0]?.id;
+        if (!vidRouteId) {
+          const [insRoute] = await connection.query(`INSERT INTO tb_config_routes (type, page, route, status) VALUES ('cpanel', 'Videos', '/app/videos', 'active')`);
+          vidRouteId = insRoute.insertId;
+        }
+
+        const [vidWebRoute] = await connection.query(`SELECT id FROM tb_config_routes WHERE type = 'web' AND route = '/videos' LIMIT 1`);
+        if (vidWebRoute.length === 0) {
+          await connection.query(`INSERT INTO tb_config_routes (type, page, route, status) VALUES ('web', 'Videos Page', '/videos', 'active')`);
+        }
+
+        const [existingVidNav] = await connection.query(`SELECT id FROM tb_board_navs WHERE org_code = 'tait' AND route_id = ? LIMIT 1`, [vidRouteId]);
+        if (existingVidNav.length === 0) {
+          await connection.query(
+            `INSERT INTO tb_board_navs (org_code, icon_id, route_id, label, position, sort_order, access_matrix, status, content_version)
+             VALUES ('tait', ?, ?, 'Videos', 'header', 10, 'organization_admin', 'active', 1)`,
+            [vidIconId, vidRouteId]
+          );
+        }
+      } catch (vidErr) {
+        console.warn('[Database] Videos route/nav ensure warning:', vidErr.message);
+      }
+
+      // Ensure tb_web_videos exists in prodPool
+      try {
+        if (prodPool) {
+          await prodPool.query(`
+            CREATE TABLE IF NOT EXISTS tb_web_videos (
+              id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+              org_code varchar(40) NOT NULL DEFAULT 'taiton',
+              title varchar(255) NOT NULL,
+              subtitle varchar(500) DEFAULT NULL,
+              category varchar(100) NOT NULL DEFAULT 'products',
+              sub_category varchar(160) DEFAULT NULL,
+              year varchar(20) DEFAULT NULL,
+              duration varchar(30) DEFAULT NULL,
+              description text DEFAULT NULL,
+              thumbnail_img varchar(500) DEFAULT NULL,
+              video_url varchar(1000) NOT NULL,
+              featured_type enum('none','main','sub') NOT NULL DEFAULT 'none',
+              featured_tag varchar(80) DEFAULT NULL,
+              view enum('view','hide') NOT NULL DEFAULT 'view',
+              status enum('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','archived','deleted') NOT NULL DEFAULT 'live',
+              sort_order int(11) NOT NULL DEFAULT 0,
+              content_version int(11) NOT NULL DEFAULT 1,
+              created_by bigint(20) unsigned DEFAULT 0,
+              created_by_name varchar(160) DEFAULT NULL,
+              created_at timestamp NOT NULL DEFAULT current_timestamp(),
+              updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+              PRIMARY KEY (id),
+              KEY ix_videos_org_status (org_code, status),
+              KEY ix_videos_category (category)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+          `);
+        }
+      } catch (prodVidErr) {
+        console.warn('[Database] prodPool tb_web_videos ensure warning:', prodVidErr.message);
+      }
+
       // Ensure nav item 73 is labeled 'UI Layouts'
       await connection.query(`UPDATE tb_board_navs SET label = 'UI Layouts' WHERE id = 73`);
+
+      // Ensure tb_web_testimonials table for dynamic Client Testimonials in UI Layouts
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS tb_web_testimonials (
+          id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+          org_code varchar(40) NOT NULL DEFAULT 'tait',
+          name varchar(160) NOT NULL,
+          location varchar(160) DEFAULT NULL,
+          designation varchar(160) DEFAULT NULL,
+          description text NOT NULL,
+          image varchar(500) DEFAULT NULL,
+          sort_order int(11) NOT NULL DEFAULT 0,
+          status enum('active','inactive','deleted') NOT NULL DEFAULT 'active',
+          created_at timestamp NOT NULL DEFAULT current_timestamp(),
+          updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+          PRIMARY KEY (id),
+          KEY ix_testi_org_status (org_code, status)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
 
       // Seed UI Layouts routes, components, and templates
       const { seedUiLayouts } = require('./seedUiLayouts');

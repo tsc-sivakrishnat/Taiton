@@ -3,6 +3,7 @@ const fs = require('fs');
 const { pool } = require('../../resources/connection');
 const contentService = require('../services/content.service');
 const spacesController = require('./spaces.controller');
+const videosController = require('./videos.controller');
 const { logAudit } = require('../utils/auditLogger');
 
 const jwt = require('jsonwebtoken');
@@ -128,6 +129,9 @@ async function evaluateApprovalRuleAndStatus({ orgCode, type, title, insertId, t
       if (contentTypeClean === 'space' || contentTypeClean === 'spaces' || contentTypeClean === 'explore_spaces' || contentTypeClean === 'explore_space' || tableName === 'tb_web_spaces') {
         return routeStr.includes('space') || routeName.includes('space') || rule.route_id === 34;
       }
+      if (contentTypeClean === 'video' || contentTypeClean === 'videos' || tableName === 'tb_web_videos') {
+        return routeStr.includes('video') || routeName.includes('video');
+      }
       if (contentTypeClean === 'ui_layout' || contentTypeClean === 'ui-layout' || contentTypeClean === 'ui_layouts' || contentTypeClean === 'layout' || tableName === 'tb_ui_component_content') {
         return routeStr.includes('ui-layout') || routeStr.includes('uilayout') || routeStr.includes('layout') || routeName.includes('layout') || rule.route_id === 35;
       }
@@ -234,6 +238,9 @@ class ContentController {
 
       if (cleanType === 'spaces' || cleanType === 'space' || cleanType === 'explore_spaces' || cleanType === 'explore_space') {
         return spacesController.getSpaces(req, res);
+      }
+      if (cleanType === 'videos' || cleanType === 'video') {
+        return videosController.getVideos(req, res);
       }
 
       if (cleanType === 'blogs' || cleanType === 'blog') {
@@ -355,7 +362,7 @@ class ContentController {
         }
 
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          if (statusParam === 'active') {
+          if (statusParam === 'active' || statusParam === 'live') {
             sql += ` AND (LOWER(c.status) = 'active' OR LOWER(c.status) = 'live')`;
           } else {
             sql += ` AND LOWER(c.status) = ?`;
@@ -389,8 +396,12 @@ class ContentController {
         }
 
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          countSql += ` AND LOWER(c.status) = ?`;
-          countParams.push(statusParam);
+          if (statusParam === 'active' || statusParam === 'live') {
+            countSql += ` AND (LOWER(c.status) = 'active' OR LOWER(c.status) = 'live')`;
+          } else {
+            countSql += ` AND LOWER(c.status) = ?`;
+            countParams.push(statusParam);
+          }
         }
         if (q) {
           countSql += ` AND (LOWER(c.category) LIKE ? OR LOWER(p.category) LIKE ?)`;
@@ -459,7 +470,7 @@ class ContentController {
           params.push(orgCode);
         }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          if (statusParam === 'active') {
+          if (statusParam === 'active' || statusParam === 'live') {
             sql += ` AND (LOWER(c.status) = 'active' OR LOWER(c.status) = 'live')`;
           } else {
             sql += ` AND LOWER(c.status) = ?`;
@@ -500,7 +511,7 @@ class ContentController {
       }
 
       if (type === 'product') {
-        let sql = `SELECT p.id, p.sort_order, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, p.created_at, p.updated_at, info.desc, info.features, info.specs, info.pdt_imgs, info.variants, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE LOWER(p.status) != 'deleted'`;
+        let sql = `SELECT p.id, p.sort_order, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, p.created_at, p.updated_at, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE LOWER(p.status) != 'deleted'`;
         const params = [];
         if (orgCode) {
           sql += ` AND LOWER(p.org_code) = LOWER(?)`;
@@ -512,7 +523,7 @@ class ContentController {
           params.push(parentIdParam);
         }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          if (statusParam === 'active') {
+          if (statusParam === 'active' || statusParam === 'live') {
             sql += ` AND (LOWER(p.status) = 'active' OR LOWER(p.status) = 'live')`;
           } else {
             sql += ` AND LOWER(p.status) = ?`;
@@ -537,7 +548,7 @@ class ContentController {
           countParams.push(parentIdParam);
         }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          if (statusParam === 'active') {
+          if (statusParam === 'active' || statusParam === 'live') {
             countSql += ` AND (LOWER(p.status) = 'active' OR LOWER(p.status) = 'live')`;
           } else {
             countSql += ` AND LOWER(p.status) = ?`;
@@ -551,40 +562,50 @@ class ContentController {
         const [countRows] = await pool.execute(countSql, countParams);
         const total = countRows[0]?.total || rows.length;
 
-        const items = rows.map((r) => ({
-          id: r.id,
-          sort_order: r.sort_order || r.id,
-          orgCode: r.org_code,
-          type: 'product',
-          title: r.product,
-          summary: r.desc || r.product,
-          status: r.status,
-          view: 'view',
-          payload: {
-            prd_id: String(r.id),
+        const items = rows.map((r) => {
+          const parsedVariants = safeJsonParse(r.variants, []);
+          const parsedKits = safeJsonParse(r.kits, []);
+          return {
+            id: r.id,
             sort_order: r.sort_order || r.id,
-            parent_id: r.parent_id,
-            cat_id: r.parent_id,
-            sub_cat_id: r.parent_id,
-            productCode: r.pdt_code,
-            product_image: r.primary_img,
-            productDescription: r.desc,
-            product_features: safeJsonParse(r.features, null),
-            product_specifications: safeJsonParse(r.specs, null),
-            other_images: safeJsonParse(r.pdt_imgs, []),
-            variants: safeJsonParse(r.variants, []),
-            brand: r.brand || '',
-            default_colour: r.default_colour || '',
-            colours: safeJsonParse(r.colours, []),
-            kits: safeJsonParse(r.kits, []),
-            url_slug: r.url_slug || '',
-            view: 'view'
-          },
-          createdBy: currentUser || 'Organization Admin',
-          created_by_name: currentUser || 'Organization Admin',
-          createdAt: r.created_at,
-          updatedAt: r.updated_at,
-        }));
+            orgCode: r.org_code,
+            type: 'product',
+            title: r.product,
+            summary: r.desc || r.product,
+            status: r.status,
+            view: 'view',
+            payload: {
+              prd_id: String(r.id),
+              sort_order: r.sort_order || r.id,
+              parent_id: r.parent_id,
+              cat_id: r.parent_id,
+              sub_cat_id: r.parent_id,
+              productCode: r.pdt_code,
+              price: r.price ?? 0,
+              product_image: r.primary_img,
+              productDescription: r.desc,
+              product_features: safeJsonParse(r.features, null),
+              product_specifications: safeJsonParse(r.specs, null),
+              addl_features: safeJsonParse(r.addl_features, null),
+              acces: safeJsonParse(r.acces, r.acces || ''),
+              related_pdts: safeJsonParse(r.related_pdts, r.related_pdts || ''),
+              other_images: safeJsonParse(r.pdt_imgs, []),
+              has_variants: Array.isArray(parsedVariants) && parsedVariants.length > 0 ? 'yes' : 'no',
+              variants: Array.isArray(parsedVariants) ? parsedVariants : [],
+              brand: r.brand || '',
+              default_colour: r.default_colour || '',
+              colours: safeJsonParse(r.colours, []),
+              has_kits: Array.isArray(parsedKits) && parsedKits.length > 0 ? 'yes' : 'no',
+              kits: Array.isArray(parsedKits) ? parsedKits : [],
+              url_slug: r.url_slug || '',
+              view: 'view'
+            },
+            createdBy: currentUser || 'Organization Admin',
+            created_by_name: currentUser || 'Organization Admin',
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+          };
+        });
 
         return res.status(200).json({ success: true, type, items, data: items, total });
       }
@@ -602,7 +623,7 @@ class ContentController {
           params.push(pdtIdParam);
         }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          if (statusParam === 'active') {
+          if (statusParam === 'active' || statusParam === 'live') {
             sql += ` AND (LOWER(v.status) = 'active' OR LOWER(v.status) = 'live')`;
           } else {
             sql += ` AND LOWER(v.status) = ?`;
@@ -627,7 +648,7 @@ class ContentController {
           countParams.push(pdtIdParam);
         }
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          if (statusParam === 'active') {
+          if (statusParam === 'active' || statusParam === 'live') {
             countSql += ` AND (LOWER(v.status) = 'active' OR LOWER(v.status) = 'live')`;
           } else {
             countSql += ` AND LOWER(v.status) = ?`;
@@ -685,8 +706,12 @@ class ContentController {
         const params = [orgCode, orgCode];
 
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          queryStr += ` AND LOWER(status) = ?`;
-          params.push(statusParam);
+          if (statusParam === 'active' || statusParam === 'live') {
+            queryStr += ` AND (LOWER(status) = 'active' OR LOWER(status) = 'live')`;
+          } else {
+            queryStr += ` AND LOWER(status) = ?`;
+            params.push(statusParam);
+          }
         }
 
         if (q) {
@@ -702,8 +727,12 @@ class ContentController {
         let countQuery = `SELECT COUNT(*) as total FROM tb_web_seo WHERE (LOWER(org_code) = LOWER(?) OR ? = '') AND status != 'archived' AND status != 'deleted' AND (is_page_seo = 1 OR (route_ext NOT LIKE 'blog-%' AND route_ext NOT LIKE 'post-%' AND route_ext NOT LIKE 'career-%' AND route_ext NOT LIKE 'job-%' AND route_ext NOT LIKE 'catalog-%' AND route_ext NOT LIKE 'cat-%' AND route_ext NOT LIKE 'subcat-%' AND route_ext NOT LIKE 'prd-%' AND route_ext NOT REGEXP '^[0-9]+$'))`;
         const countParams = [orgCode, orgCode];
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
-          countQuery += ` AND LOWER(status) = ?`;
-          countParams.push(statusParam);
+          if (statusParam === 'active' || statusParam === 'live') {
+            countQuery += ` AND (LOWER(status) = 'active' OR LOWER(status) = 'live')`;
+          } else {
+            countQuery += ` AND LOWER(status) = ?`;
+            countParams.push(statusParam);
+          }
         }
         if (q) {
           countQuery += ` AND (LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(focus_keywords) LIKE ? OR LOWER(route_ext) LIKE ?)`;
@@ -713,39 +742,45 @@ class ContentController {
         const [countRows] = await pool.execute(countQuery, countParams);
         const total = countRows[0]?.total || rows.length;
 
-        const items = rows.map((r) => ({
-          id: r.id,
-          orgCode: r.org_code,
-          type: 'seo_page',
-          title: r.title,
-          summary: r.description,
-          status: r.status,
-          view: r.view || 'view',
-          payload: {
-            page_name: r.title,
-            seo_meta_title: r.title,
-            seo_meta_description: r.description,
-            focus_keyword: r.focus_keywords,
-            secondary_keywords: r.keywords,
-            featured_image: r.img,
-            og_image: r.img,
-            image_alt_text: r.img_alt,
-            related_products: r.related_products,
-            robots_tag: r.robot,
-            url_slug: r.route_ext,
-            page_url: r.route_ext,
-            canonical_url: r.canonical_url || null,
-            og_title: r.og_title || r.title || null,
-            og_description: r.og_description || r.description || null,
-            schema_type: r.schema_type || null,
+        const items = rows.map((r) => {
+          const normRoutePath = r.route_ext
+            ? (String(r.route_ext).startsWith('/') ? r.route_ext : `/${r.route_ext}`)
+            : '/';
+          const cleanSlug = normRoutePath === '/' ? 'home' : normRoutePath.replace(/^\/+/, '');
+          return {
+            id: r.id,
+            orgCode: r.org_code,
+            type: 'seo_page',
+            title: r.title,
+            summary: r.description,
             status: r.status,
             view: r.view || 'view',
-          },
-          createdBy: currentUser || 'User',
-          created_by_name: currentUser || 'User',
-          createdAt: r.created_at,
-          updatedAt: r.updated_at,
-        }));
+            payload: {
+              page_name: r.title,
+              seo_meta_title: r.title,
+              seo_meta_description: r.description,
+              focus_keyword: r.focus_keywords,
+              secondary_keywords: r.keywords,
+              featured_image: r.img,
+              og_image: r.img,
+              image_alt_text: r.img_alt,
+              related_products: r.related_products,
+              robots_tag: r.robot || 'index, follow',
+              url_slug: cleanSlug,
+              page_url: normRoutePath,
+              canonical_url: r.canonical_url || null,
+              og_title: r.og_title || r.title || null,
+              og_description: r.og_description || r.description || null,
+              schema_type: r.schema_type || null,
+              status: r.status,
+              view: r.view || 'view',
+            },
+            createdBy: currentUser || 'User',
+            created_by_name: currentUser || 'User',
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+          };
+        });
 
         return res.status(200).json({
           success: true,
@@ -941,6 +976,9 @@ class ContentController {
       if (cleanType === 'spaces' || cleanType === 'space' || cleanType === 'explore_spaces' || cleanType === 'explore_space') {
         return spacesController.getSpaceById(req, res);
       }
+      if (cleanType === 'videos' || cleanType === 'video') {
+        return videosController.getVideoById(req, res);
+      }
 
       if (cleanType === 'blogs' || cleanType === 'blog') {
         const blog = await contentService.getBlogById(numId, orgCode);
@@ -1127,6 +1165,10 @@ class ContentController {
         if (rows.length === 0) return res.status(404).json({ success: false, message: `SEO configuration #${id} not found` });
         const r = rows[0];
 
+        const normRoutePath = r.route_ext
+          ? (String(r.route_ext).startsWith('/') ? r.route_ext : `/${r.route_ext}`)
+          : '/';
+        const cleanSlug = normRoutePath === '/' ? 'home' : normRoutePath.replace(/^\/+/, '');
         const payload = {
           page_name: r.title,
           seo_meta_title: r.title,
@@ -1137,9 +1179,9 @@ class ContentController {
           og_image: r.img,
           image_alt_text: r.img_alt,
           related_products: r.related_products,
-          robots_tag: r.robot,
-          url_slug: r.route_ext,
-          page_url: r.route_ext,
+          robots_tag: r.robot || 'index, follow',
+          url_slug: cleanSlug,
+          page_url: normRoutePath,
           canonical_url: r.canonical_url || null,
           og_title: r.og_title || r.title || null,
           og_description: r.og_description || r.description || null,
@@ -1270,13 +1312,38 @@ class ContentController {
 
       if (type === 'product') {
         const [rows] = await pool.execute(
-          `SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, info.desc, info.features, info.specs, info.pdt_imgs, info.variants, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE (p.id = ? OR LOWER(p.product) = LOWER(?) OR LOWER(p.pdt_code) = LOWER(?)) AND p.status != 'deleted'`,
+          `SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE (p.id = ? OR LOWER(p.product) = LOWER(?) OR LOWER(p.pdt_code) = LOWER(?)) AND p.status != 'deleted'`,
           [numId, cleanIdStr, cleanIdStr]
         );
         if (rows.length === 0) {
           return res.status(404).json({ success: false, message: `Product #${id} not found` });
         }
         const r = rows[0];
+
+        let resolvedCatId = r.parent_id;
+        let resolvedSubCatId = null;
+        let resolvedSubSubCatId = null;
+        try {
+          const [allCats] = await pool.execute('SELECT id, parent_id, type FROM tb_pdt_categories');
+          const catMap = new Map(allCats.map((c) => [Number(c.id), c]));
+          const leaf = catMap.get(Number(r.parent_id));
+          if (leaf) {
+            const leafType = String(leaf.type || '').toLowerCase();
+            if (leafType === 's2c' || leafType === 'sub sub category') {
+              resolvedSubSubCatId = leaf.id;
+              const sc = catMap.get(Number(leaf.parent_id));
+              if (sc) {
+                resolvedSubCatId = sc.id;
+                resolvedCatId = sc.parent_id || sc.id;
+              }
+            } else if (leafType === 'sc' || leafType === 'sub category' || Number(leaf.parent_id) > 0) {
+              resolvedSubCatId = leaf.id;
+              resolvedCatId = leaf.parent_id || leaf.id;
+            } else {
+              resolvedCatId = leaf.id;
+            }
+          }
+        } catch (catErr) { }
 
         let s = {};
         try {
@@ -1287,35 +1354,65 @@ class ContentController {
           s = seoRows[0] || {};
         } catch (e) { }
 
+        let parsedVariants = safeJsonParse(r.variants, []);
+        if (!Array.isArray(parsedVariants) || parsedVariants.length === 0) {
+          try {
+            const [tbVars] = await pool.execute(
+              `SELECT var_code, name, colour, primary_img FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(status) != 'deleted' ORDER BY sort_order ASC, id ASC`,
+              [r.id]
+            );
+            parsedVariants = tbVars.map((v) => ({
+              variantId: v.var_code || '',
+              variantName: v.name || '',
+              variantDisplay: v.primary_img || '',
+              colour: v.colour || '',
+              sku: v.var_code || '',
+            }));
+          } catch (vErr) { }
+        }
+        const parsedKits = safeJsonParse(r.kits, []);
         const item = {
           id: r.id,
           orgCode: r.org_code,
           type: 'product',
           title: r.product,
           summary: r.desc || r.product,
+          price: r.price ?? 0,
           status: r.status,
           payload: {
             prd_id: String(r.id),
             parent_id: r.parent_id,
-            cat_id: r.parent_id,
-            sub_cat_id: r.parent_id,
+            cat_id: resolvedCatId,
+            sub_cat_id: resolvedSubCatId,
+            sub_sub_cat_id: resolvedSubSubCatId,
             productCode: r.pdt_code,
+            price: r.price !== undefined && r.price !== null ? Number(r.price) : '',
+            discount: '',
             product_image: r.primary_img,
             brand: r.brand || '',
             default_colour: r.default_colour || '',
             colours: safeJsonParse(r.colours, []),
-            kits: safeJsonParse(r.kits, []),
+            has_kits: Array.isArray(parsedKits) && parsedKits.length > 0 ? 'yes' : 'no',
+            kits: Array.isArray(parsedKits) ? parsedKits : [],
             url_slug: r.url_slug || '',
+            url: r.url_slug ? `/product/${r.url_slug}` : '',
             productDescription: r.desc,
             product_features: safeJsonParse(r.features, null),
             product_specifications: safeJsonParse(r.specs, null),
+            addl_features: safeJsonParse(r.addl_features, null),
+            acces: safeJsonParse(r.acces, r.acces || ''),
+            related_pdts: safeJsonParse(r.related_pdts, r.related_pdts || s.related_products || ''),
             other_images: safeJsonParse(r.pdt_imgs, []),
-            variants: safeJsonParse(r.variants, []),
+            has_variants: Array.isArray(parsedVariants) && parsedVariants.length > 0 ? 'yes' : 'no',
+            variants: Array.isArray(parsedVariants) ? parsedVariants : [],
             image_alt_text: s.img_alt || null,
             seo_meta_title: s.title || null,
             seo_meta_description: s.description || null,
             focus_keyword: s.focus_keywords || null,
             secondary_keywords: s.keywords || null,
+            canonical_url: s.canonical_url || null,
+            og_title: s.og_title || null,
+            og_description: s.og_description || null,
             robot: s.robot || 'index, follow'
           },
           createdBy: currentUser || 'Organization Admin',
@@ -1423,16 +1520,19 @@ class ContentController {
       if (cleanType === 'spaces' || cleanType === 'space' || cleanType === 'explore_spaces' || cleanType === 'explore_space') {
         return spacesController.createSpace(req, res);
       }
+      if (cleanType === 'videos' || cleanType === 'video') {
+        return videosController.createVideo(req, res);
+      }
 
       if (cleanType === 'blogs' || cleanType === 'blog') {
         const fullPayloadJson = typeof payload === 'object' ? JSON.stringify(payload) : (payload?.blog_content || payload?.post_content || null);
         const blogData = {
-          highlighter: payload?.highlighter || payload?.blog_category || null,
+          highlighter: payload?.highlighter || payload?.blog_category || payload?.sub_category || null,
           title,
-          description: summary || payload?.seo_meta_description || payload?.description || null,
+          description: payload?.blog_description || payload?.description || summary || payload?.seo_meta_description || null,
           written_by: payload?.author_name || payload?.written_by || currentUser,
           status,
-          primary_image: payload?.featured_image || payload?.primary_image || null,
+          primary_image: payload?.featured_image || payload?.main_image || payload?.primary_image || null,
           post_content: fullPayloadJson,
         };
         const created = await contentService.createBlog(orgCode, blogData);
@@ -1595,7 +1695,7 @@ class ContentController {
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
-          const relPdts = payload?.related_products || null;
+          const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
 
           const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
@@ -1641,17 +1741,23 @@ class ContentController {
         insertId = result.insertId;
 
         const pdtDesc = payload?.productDescription || summary || title;
+        const pdtPrice = payload?.price !== undefined && payload?.price !== '' && payload?.price !== null ? Number(payload.price) : 0;
         const featuresStr = payload?.product_features ? JSON.stringify(payload.product_features) : null;
         const specsStr = payload?.product_specifications ? JSON.stringify(payload.product_specifications) : null;
         const addlFeaturesStr = payload?.addl_features ? JSON.stringify(payload.addl_features) : null;
         const pdtImgsStr = payload?.other_images ? JSON.stringify(payload.other_images) : null;
         const variantsStr = payload?.variants ? JSON.stringify(payload.variants) : null;
         const accesStr = payload?.acces ? (typeof payload.acces === 'object' ? JSON.stringify(payload.acces) : String(payload.acces)) : null;
-        const relatedPdtsStr = payload?.related_pdts || payload?.related_products ? (typeof (payload.related_pdts || payload.related_products) === 'object' ? JSON.stringify(payload.related_pdts || payload.related_products) : String(payload.related_pdts || payload.related_products)) : null;
+        const rawRel = payload?.related_pdts || payload?.related_products;
+        const relatedPdtsStr = rawRel
+          ? (typeof rawRel === 'object'
+              ? JSON.stringify(rawRel)
+              : JSON.stringify(String(rawRel).split(',').map((s) => s.trim()).filter(Boolean)))
+          : null;
 
         await pool.execute(
-          `INSERT INTO tb_pdt_product_info (pdt_id, \`desc\`, features, specs, addl_features, pdt_imgs, variants, acces, related_pdts, brand, default_colour, colours, kits, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-          [insertId, pdtDesc, featuresStr, specsStr, addlFeaturesStr, pdtImgsStr, variantsStr, accesStr, relatedPdtsStr, brand, defaultColour, coloursStr, kitsStr]
+          `INSERT INTO tb_pdt_product_info (pdt_id, \`desc\`, price, features, specs, addl_features, pdt_imgs, variants, acces, related_pdts, brand, default_colour, colours, kits, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          [insertId, pdtDesc, pdtPrice, featuresStr, specsStr, addlFeaturesStr, pdtImgsStr, variantsStr, accesStr, relatedPdtsStr, brand, defaultColour, coloursStr, kitsStr]
         );
 
         try {
@@ -1660,7 +1766,7 @@ class ContentController {
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
-          const relPdts = payload?.related_products || null;
+          const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
 
           const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
@@ -1732,19 +1838,23 @@ class ContentController {
         const imgAlt = payload?.image_alt_text || null;
         const relPdts = payload?.related_products || null;
         const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
-        const routeExt = payload?.url_slug || payload?.page_url || payload?.route_ext || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const rawRoute = payload?.page_url || payload?.route_ext || payload?.url_slug || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const routeExt = (rawRoute === '/' || /^(blog|post|career|job|catalog|cat|subcat|prd)-/i.test(String(rawRoute)) || /^\d+$/.test(String(rawRoute)))
+          ? String(rawRoute).trim()
+          : (String(rawRoute).trim().startsWith('/') ? String(rawRoute).trim() : `/${String(rawRoute).trim()}`);
         const canonicalUrl = payload?.canonical_url || null;
         const ogTitle = payload?.og_title || seoTitle;
         const ogDesc = payload?.og_description || seoDesc;
         const schemaType = payload?.schema_type || null;
 
-        const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+        const [matchedRoutes] = await pool.execute('SELECT id FROM tb_config_routes WHERE route = ? LIMIT 1', [routeExt]);
+        const [rRows] = matchedRoutes.length > 0 ? [matchedRoutes] : await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
         const routeId = rRows[0]?.id || 1;
 
         const [result] = await pool.execute(
           `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, schema_type, status, view, is_page_seo, content_version)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`,
-          [orgCode, routeId, routeExt, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, schemaType, status, view || 'view']
+          [orgCode, routeId, routeExt, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, schemaType, status, view || payload?.view || 'view']
         );
         insertId = result.insertId;
 
@@ -1840,6 +1950,9 @@ class ContentController {
       if (cleanType === 'spaces' || cleanType === 'space' || cleanType === 'explore_spaces' || cleanType === 'explore_space') {
         return spacesController.updateSpace(req, res);
       }
+      if (cleanType === 'videos' || cleanType === 'video') {
+        return videosController.updateVideo(req, res);
+      }
 
       const user = extractUserFromReq(req);
       const orgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
@@ -1894,13 +2007,13 @@ class ContentController {
 
         await pool.execute(
           `UPDATE tb_web_blogs SET title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [title, summary || payload?.seo_meta_description || payload?.description || null, payload?.author_name || null, payload?.blog_category || null, status, id]
+          [title, payload?.blog_description || payload?.description || summary || payload?.seo_meta_description || null, payload?.author_name || null, payload?.blog_category || payload?.highlighter || payload?.sub_category || null, status, id]
         );
 
         const fullPayloadJson = typeof payload === 'object' ? JSON.stringify(payload) : (payload?.blog_content || payload?.post_content || null);
         await pool.execute(
           `INSERT INTO tb_web_blog_content (blog_id, primary_image, post_content) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE primary_image=VALUES(primary_image), post_content=VALUES(post_content)`,
-          [id, payload?.featured_image || payload?.primary_image || null, fullPayloadJson]
+          [id, payload?.featured_image || payload?.main_image || payload?.primary_image || null, fullPayloadJson]
         );
 
         try {
@@ -2025,7 +2138,7 @@ class ContentController {
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
-          const relPdts = payload?.related_products || null;
+          const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
 
           const [uRes] = await pool.execute(
@@ -2089,17 +2202,23 @@ class ContentController {
         );
 
         const pdtDesc = payload?.productDescription || summary || title;
+        const pdtPrice = payload?.price !== undefined && payload?.price !== '' && payload?.price !== null ? Number(payload.price) : 0;
         const featuresStr = payload?.product_features ? JSON.stringify(payload.product_features) : null;
         const specsStr = payload?.product_specifications ? JSON.stringify(payload.product_specifications) : null;
         const addlFeaturesStr = payload?.addl_features ? JSON.stringify(payload.addl_features) : null;
         const pdtImgsStr = payload?.other_images ? JSON.stringify(payload.other_images) : null;
         const variantsStr = payload?.variants ? JSON.stringify(payload.variants) : null;
         const accesStr = payload?.acces ? (typeof payload.acces === 'object' ? JSON.stringify(payload.acces) : String(payload.acces)) : null;
-        const relatedPdtsStr = payload?.related_pdts || payload?.related_products ? (typeof (payload.related_pdts || payload.related_products) === 'object' ? JSON.stringify(payload.related_pdts || payload.related_products) : String(payload.related_pdts || payload.related_products)) : null;
+        const rawRel = payload?.related_pdts || payload?.related_products;
+        const relatedPdtsStr = rawRel
+          ? (typeof rawRel === 'object'
+              ? JSON.stringify(rawRel)
+              : JSON.stringify(String(rawRel).split(',').map((s) => s.trim()).filter(Boolean)))
+          : null;
 
         await pool.execute(
-          `UPDATE tb_pdt_product_info SET \`desc\` = ?, features = ?, specs = ?, addl_features = ?, pdt_imgs = ?, variants = ?, acces = ?, related_pdts = ?, brand = ?, default_colour = ?, colours = ?, kits = ? WHERE pdt_id = ?`,
-          [pdtDesc, featuresStr, specsStr, addlFeaturesStr, pdtImgsStr, variantsStr, accesStr, relatedPdtsStr, brand, defaultColour, coloursStr, kitsStr, id]
+          `UPDATE tb_pdt_product_info SET \`desc\` = ?, price = ?, features = ?, specs = ?, addl_features = ?, pdt_imgs = ?, variants = ?, acces = ?, related_pdts = ?, brand = ?, default_colour = ?, colours = ?, kits = ? WHERE pdt_id = ?`,
+          [pdtDesc, pdtPrice, featuresStr, specsStr, addlFeaturesStr, pdtImgsStr, variantsStr, accesStr, relatedPdtsStr, brand, defaultColour, coloursStr, kitsStr, id]
         );
 
         try {
@@ -2108,7 +2227,7 @@ class ContentController {
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
-          const relPdts = payload?.related_products || null;
+          const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
 
           const [uRes] = await pool.execute(
@@ -2197,7 +2316,10 @@ class ContentController {
         const imgAlt = payload?.image_alt_text || null;
         const relPdts = payload?.related_products || null;
         const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
-        const routeExt = payload?.url_slug || payload?.page_url || payload?.route_ext || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const rawRoute = payload?.page_url || payload?.route_ext || payload?.url_slug || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const routeExt = (rawRoute === '/' || /^(blog|post|career|job|catalog|cat|subcat|prd)-/i.test(String(rawRoute)) || /^\d+$/.test(String(rawRoute)))
+          ? String(rawRoute).trim()
+          : (String(rawRoute).trim().startsWith('/') ? String(rawRoute).trim() : `/${String(rawRoute).trim()}`);
         const canonicalUrl = payload?.canonical_url || null;
         const ogTitle = payload?.og_title || seoTitle;
         const ogDesc = payload?.og_description || seoDesc;
@@ -2205,7 +2327,7 @@ class ContentController {
 
         await pool.execute(
           `UPDATE tb_web_seo SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, route_ext = ?, canonical_url = ?, og_title = ?, og_description = ?, schema_type = ?, status = ?, view = ?, is_page_seo = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, routeExt, canonicalUrl, ogTitle, ogDesc, schemaType, status, payload?.view || 'view', id]
+          [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, routeExt, canonicalUrl, ogTitle, ogDesc, schemaType, status, view || payload?.view || 'view', id]
         );
 
         await logAudit({
@@ -2282,6 +2404,9 @@ class ContentController {
 
       if (cleanType === 'spaces' || cleanType === 'space' || cleanType === 'explore_spaces' || cleanType === 'explore_space') {
         return spacesController.deleteSpace(req, res);
+      }
+      if (cleanType === 'videos' || cleanType === 'video') {
+        return videosController.deleteVideo(req, res);
       }
 
       const currentUser = await getUserFullName(req);
@@ -3206,6 +3331,7 @@ class ContentController {
         { name: 'tb_pdt_products', type: 'product', titleCol: 'product' },
         { name: 'tb_pdt_variants', type: 'variant', titleCol: 'variant_name' },
         { name: 'tb_web_spaces', type: 'explore_space', titleCol: 'title' },
+        { name: 'tb_web_videos', type: 'video', titleCol: 'title' },
       ];
 
       if (orgCode) {
@@ -3508,6 +3634,8 @@ class ContentController {
         await pool.execute(`UPDATE tb_web_catalogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
       } else if (targetTable === 'tb_web_spaces' || type === 'space' || type === 'spaces' || type === 'explore_space') {
         await pool.execute(`UPDATE tb_web_spaces SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+      } else if (targetTable === 'tb_web_videos' || type === 'video' || type === 'videos') {
+        await pool.execute(`UPDATE tb_web_videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
       } else if (targetTable === 'tb_web_seo' || type === 'seo' || type === 'seo_page') {
         await pool.execute(`UPDATE tb_web_seo SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
       } else if (targetTable === 'tb_ui_component_content' || type === 'ui_layout' || type === 'ui-layout') {
@@ -3559,7 +3687,8 @@ class ContentController {
   async getBlogs(req, res) {
     try {
       const user = extractUserFromReq(req);
-      const orgCode = req.query.org_code || user?.org_code || req.user?.org_code || 'taiton';
+      const rawOrg = req.headers?.['x-org-code'] || req.query.org_code || user?.org_code || req.user?.org_code || 'taiton';
+      const orgCode = rawOrg === 'techtrole' ? 'tait' : rawOrg;
       const blogs = await contentService.getBlogs(orgCode);
       return res.status(200).json({
         success: true,

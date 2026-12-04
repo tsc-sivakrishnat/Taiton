@@ -194,7 +194,8 @@ class SupportController {
   // GET /cpanel-api/web-responses or /cpanel-api/customer-requests
   async getWebResponses(req, res) {
     try {
-      const orgCode = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+      const rawOrg = req.headers?.['x-org-code'] || req.query.org_code || req.user?.org_code || req.body?.org_code || null;
+      const orgCode = rawOrg === 'techtrole' ? 'tait' : rawOrg;
       const rows = await supportService.getWebResponses(orgCode);
       return res.status(200).json({
         success: true,
@@ -237,7 +238,8 @@ class SupportController {
   async updateWebResponse(req, res) {
     try {
       const { id } = req.params;
-      const orgCode = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+      const rawOrg = req.headers?.['x-org-code'] || req.query.org_code || req.user?.org_code || req.body?.org_code || null;
+      const orgCode = rawOrg === 'techtrole' ? 'tait' : rawOrg;
       await supportService.updateWebResponse(id, orgCode, req.body);
       return res.status(200).json({ success: true, message: 'Web response updated' });
     } catch (error) {
@@ -250,7 +252,8 @@ class SupportController {
   async deleteWebResponse(req, res) {
     try {
       const { id } = req.params;
-      const orgCode = req.user?.org_code || req.query.org_code || null;
+      const rawOrg = req.headers?.['x-org-code'] || req.query.org_code || req.user?.org_code || null;
+      const orgCode = rawOrg === 'techtrole' ? 'tait' : rawOrg;
       await supportService.deleteWebResponse(id, orgCode);
       return res.status(200).json({ success: true, message: 'Web response deleted' });
     } catch (error) {
