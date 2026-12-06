@@ -1438,7 +1438,7 @@ class ContentController {
           status: r.status,
           payload: {
             variant_id: String(r.id),
-            product_id: r.pdt_id,
+            product_id: r.pdt_id !== null && r.pdt_id !== undefined ? String(r.pdt_id) : '',
             variantCode: r.var_code,
             variant_code: r.var_code,
             var_code: r.var_code,

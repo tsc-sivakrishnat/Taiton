@@ -1,0 +1,1 @@
+import{u as e}from"./index-DjjYBQTh.js";function t({permission:t,children:n,fallback:r=null}){let{can:i}=e();return!t||i(t)?n:r}export{t};
