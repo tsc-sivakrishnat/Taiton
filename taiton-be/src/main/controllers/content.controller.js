@@ -1043,15 +1043,23 @@ class ContentController {
       }
 
       if (cleanType === 'careers' || cleanType === 'career') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_careers WHERE id = ? AND org_code = ?`, [numId, orgCode]);
+        const [rows] = await pool.execute(
+          `SELECT * FROM tb_web_careers
+           WHERE id = ?
+             AND (org_code = ? OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))`,
+          [numId, orgCode, orgCode]
+        );
         if (rows.length === 0) return res.status(404).json({ success: false, message: `Career #${id} not found` });
         const r = rows[0];
 
         let s = {};
         try {
           const [seoRows] = await pool.execute(
-            `SELECT * FROM tb_web_seo WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'career%' OR route_ext LIKE 'job%'))) AND LOWER(org_code) = LOWER(?) ORDER BY id DESC LIMIT 1`,
-            [`career-${r.id}`, String(r.id), r.title, orgCode]
+            `SELECT * FROM tb_web_seo
+             WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'career%' OR route_ext LIKE 'job%')))
+               AND (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
+             ORDER BY id DESC LIMIT 1`,
+            [`career-${r.id}`, String(r.id), r.title, orgCode, orgCode]
           );
           s = seoRows[0] || {};
         } catch (e) { }
@@ -1068,6 +1076,7 @@ class ContentController {
         }
 
         const payload = {
+          ...r,
           job_id: `job-${r.id}`,
           title: r.title,
           department: r.department,
@@ -1075,11 +1084,11 @@ class ContentController {
           employment_type: r.employment_type,
           experience: r.experience || null,
           salary_range: r.salary_range || null,
-          description: r.description,
+          description: r.description || '',
           requirements: parsedReq,
           apply_email: r.apply_link || 'careers@taiton.in',
           seo_meta_title: s.title || r.title,
-          seo_meta_description: s.description || r.description,
+          seo_meta_description: s.description || '',
           focus_keyword: s.focus_keywords || null,
           secondary_keywords: s.keywords || null,
           canonical_url: s.canonical_url || null,
@@ -1087,7 +1096,6 @@ class ContentController {
           og_title: s.og_title || s.title || null,
           og_description: s.og_description || s.description || null,
           og_image: s.og_image || null,
-          ...r
         };
         payload.requirements = parsedReq;
 
@@ -1507,7 +1515,8 @@ class ContentController {
       const { type } = req.params;
       let insertId = 0;
       const user = extractUserFromReq(req);
-      const orgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
+      const rawOrgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
+      const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       const title = req.body.title || req.body.name || req.body.page_name || 'Untitled';
       const summary = req.body.summary || req.body.description || null;
       const status = req.body.status || 'draft';
@@ -1955,7 +1964,8 @@ class ContentController {
       }
 
       const user = extractUserFromReq(req);
-      const orgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
+      const rawOrgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
+      const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       const title = req.body.title || req.body.name || 'Untitled';
       const summary = req.body.summary || null;
       const requestedStatus = String(req.body.status || '').toLowerCase();
@@ -2054,10 +2064,68 @@ class ContentController {
           const [oldRows] = await pool.execute(`SELECT * FROM tb_web_careers WHERE id = ?`, [id]);
           if (oldRows.length > 0) oldVal = oldRows[0];
         } catch (e) { }
+        const careerDescription = payload?.description !== undefined
+          ? (payload.description || null)
+          : (oldVal?.description ?? summary ?? null);
+        const careerRequirements = payload?.requirements !== undefined
+          ? (Array.isArray(payload.requirements) ? JSON.stringify(payload.requirements) : (payload.requirements || null))
+          : (oldVal?.requirements ?? null);
+        const careerApplyLink = payload?.apply_email || payload?.apply_link || oldVal?.apply_link || null;
+
         await pool.execute(
-          `UPDATE tb_web_careers SET title = ?, department = ?, location = ?, employment_type = ?, description = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [title, payload.department || null, payload.location || null, payload.employment_type || null, summary || payload.description || null, status, id]
+          `UPDATE tb_web_careers
+           SET title = ?, department = ?, location = ?, employment_type = ?, description = ?, requirements = ?, apply_link = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+          [
+            title,
+            payload?.department || null,
+            payload?.location || null,
+            payload?.employment_type || null,
+            careerDescription,
+            careerRequirements,
+            careerApplyLink,
+            status,
+            id,
+          ]
         );
+
+        if (payload?.seo_meta_title !== undefined || payload?.seo_meta_description !== undefined) {
+          try {
+            const seoTitle = payload?.seo_meta_title || title;
+            const seoDesc = payload?.seo_meta_description || '';
+            const focusKw = payload?.focus_keyword || null;
+            const secKw = payload?.secondary_keywords || null;
+            const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
+            const canonicalUrl = payload?.canonical_url || null;
+            const ogTitle = payload?.og_title || seoTitle;
+            const ogDesc = payload?.og_description || seoDesc;
+            const ogImage = payload?.og_image || null;
+
+            const [existingSeo] = await pool.execute(
+              `SELECT id FROM tb_web_seo WHERE route_ext = ? ORDER BY id DESC LIMIT 1`,
+              [`career-${id}`]
+            );
+            if (existingSeo.length > 0) {
+              await pool.execute(
+                `UPDATE tb_web_seo
+                 SET title = ?, description = ?, focus_keywords = ?, keywords = ?, robot = ?, canonical_url = ?, og_title = ?, og_description = ?, img = COALESCE(?, img), updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?`,
+                [seoTitle, seoDesc, focusKw, secKw, robotTag, canonicalUrl, ogTitle, ogDesc, ogImage, existingSeo[0].id]
+              );
+            } else {
+              const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+              const routeId = rRows[0]?.id || 1;
+              await pool.execute(
+                `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, robot, canonical_url, og_title, og_description, img, status, content_version)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
+                [oldVal?.org_code || orgCode, routeId, `career-${id}`, seoTitle, seoDesc, focusKw, secKw, robotTag, canonicalUrl, ogTitle, ogDesc, ogImage]
+              );
+            }
+          } catch (seoErr) {
+            console.error('[ContentController.updateContent] Warning - tb_web_seo update failed for career:', seoErr.message);
+          }
+        }
+
         await logAudit({
           orgCode,
           tableName: 'tb_web_careers',
@@ -3709,7 +3777,8 @@ class ContentController {
   // POST /cpanel-api/blogs
   async createBlog(req, res) {
     try {
-      const orgCode = req.body.org_code || req.query.org_code || 'techtrole';
+      const rawOrgCode = req.body.org_code || req.query.org_code || req.user?.org_code || 'tait';
+      const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       const { title } = req.body;
       if (!title) {
         return res.status(400).json({
@@ -3758,7 +3827,8 @@ class ContentController {
   // POST /cpanel-api/careers
   async createCareer(req, res) {
     try {
-      const orgCode = req.body.org_code || req.query.org_code || 'techtrole';
+      const rawOrgCode = req.body.org_code || req.query.org_code || req.user?.org_code || 'tait';
+      const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       const { title } = req.body;
       if (!title) {
         return res.status(400).json({
@@ -3807,7 +3877,8 @@ class ContentController {
   // POST /cpanel-api/catalogs
   async createCatalog(req, res) {
     try {
-      const orgCode = req.body.org_code || req.query.org_code || 'techtrole';
+      const rawOrgCode = req.body.org_code || req.query.org_code || req.user?.org_code || 'tait';
+      const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       const { name, file_url } = req.body;
       if (!name || !file_url) {
         return res.status(400).json({

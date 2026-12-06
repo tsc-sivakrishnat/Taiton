@@ -109,11 +109,10 @@ const uiLayoutQueries = {
       `SELECT pc.*, t.template_key as active_template_key, t.label as active_template_label
        FROM tb_ui_page_components pc
        LEFT JOIN tb_ui_templates t ON pc.active_template_id = t.id
-       WHERE (pc.org_code = ? OR pc.org_code = 'tait' OR pc.org_code = 'taiton')
+       WHERE (pc.org_code = ? OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(pc.org_code) IN ('tait', 'taiton', 'org_taiton')))
          AND pc.page_route_id = ? AND pc.component_id = ?
-       ORDER BY (pc.org_code = ?) DESC
-       LIMIT 1`,
-      [cleanOrg, Number(pageRouteId), Number(componentId), cleanOrg]
+       ORDER BY (pc.org_code = ?) DESC, pc.id ASC`,
+      [cleanOrg, cleanOrg, Number(pageRouteId), Number(componentId), cleanOrg]
     );
 
     const pageComponent = pcRows[0] || null;
@@ -125,16 +124,20 @@ const uiLayoutQueries = {
       };
     }
 
+    const pcIds = pcRows.map((row) => row.id);
+    const placeholders = pcIds.map(() => '?').join(',');
     const [contentRows] = await pool.query(
       `SELECT c.*, t.template_key
        FROM tb_ui_component_content c
        LEFT JOIN tb_ui_templates t ON c.template_id = t.id
-       WHERE c.page_component_id = ?
-       ORDER BY c.id DESC`,
-      [pageComponent.id]
+       WHERE c.page_component_id IN (${placeholders})
+       ORDER BY (c.page_component_id = ?) DESC, c.updated_at DESC, c.id DESC`,
+      [...pcIds, pageComponent.id]
     );
 
-    const draft = contentRows.find((r) => r.status === 'ready_to_live' || r.status === 'approved' || r.status === 'pending_approval' || r.status === 'draft') || null;
+    const draft = contentRows.find(
+      (r) => r.status === 'ready_to_live' || r.status === 'approved' || r.status === 'pending_approval' || r.status === 'draft' || r.status === ''
+    ) || null;
     const live = contentRows.find((r) => r.status === 'live') || null;
 
     return {
@@ -152,9 +155,11 @@ const uiLayoutQueries = {
 
     // 1. Ensure or update tb_ui_page_components
     const [existingPc] = await pool.query(
-      `SELECT id, active_template_id, status FROM tb_ui_page_components 
-       WHERE org_code = ? AND page_route_id = ? AND component_id = ? LIMIT 1`,
-      [orgCode, Number(pageRouteId), Number(componentId)]
+      `SELECT id, org_code, active_template_id, status FROM tb_ui_page_components 
+       WHERE (org_code = ? OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
+         AND page_route_id = ? AND component_id = ?
+       ORDER BY (org_code = ?) DESC, id ASC LIMIT 1`,
+      [orgCode, orgCode, Number(pageRouteId), Number(componentId), orgCode]
     );
 
     let pageComponentId;
@@ -177,9 +182,11 @@ const uiLayoutQueries = {
       );
     }
 
-    // 2. Check if a non-live record exists in tb_ui_component_content
+    // 2. Check if a non-live record exists in tb_ui_component_content (update newest to match getComponentConfig ordering)
     const [existingNonLive] = await pool.query(
-      `SELECT id FROM tb_ui_component_content WHERE page_component_id = ? AND status IN ('draft', 'pending_approval', 'approved', 'ready_to_live') LIMIT 1`,
+      `SELECT id FROM tb_ui_component_content
+       WHERE page_component_id = ? AND status IN ('', 'draft', 'pending_approval', 'approved', 'ready_to_live')
+       ORDER BY id DESC LIMIT 1`,
       [pageComponentId]
     );
 
@@ -226,9 +233,11 @@ const uiLayoutQueries = {
   async publishConfig({ orgCode, pageRouteId, componentId, templateId, contentJson, userId }) {
     // 1. Ensure or update tb_ui_page_components to live
     const [existingPc] = await pool.query(
-      `SELECT id FROM tb_ui_page_components 
-       WHERE org_code = ? AND page_route_id = ? AND component_id = ? LIMIT 1`,
-      [orgCode, Number(pageRouteId), Number(componentId)]
+      `SELECT id, org_code FROM tb_ui_page_components 
+       WHERE (org_code = ? OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')))
+         AND page_route_id = ? AND component_id = ?
+       ORDER BY (org_code = ?) DESC, id ASC LIMIT 1`,
+      [orgCode, orgCode, Number(pageRouteId), Number(componentId), orgCode]
     );
 
     let pageComponentId;
@@ -255,9 +264,11 @@ const uiLayoutQueries = {
       [pageComponentId]
     );
 
-    // 3. If a draft existed, update it to live, or insert new live record
+    // 3. If a non-live draft existed, update it to live, or insert new live record
     const [existingDraft] = await pool.query(
-      `SELECT id FROM tb_ui_component_content WHERE page_component_id = ? AND status = 'draft' LIMIT 1`,
+      `SELECT id FROM tb_ui_component_content
+       WHERE page_component_id = ? AND status IN ('', 'draft', 'pending_approval', 'approved', 'ready_to_live')
+       ORDER BY id DESC LIMIT 1`,
       [pageComponentId]
     );
 
@@ -306,8 +317,8 @@ const uiLayoutQueries = {
        JOIN tb_ui_templates t 
          ON cnt.template_id = t.id
        WHERE c.page_route_id = ? AND c.status = 'active'
-       ORDER BY pc.sort_order ASC, c.id ASC`,
-      [cleanOrg, Number(pageRouteId)]
+       ORDER BY (pc.org_code = ?) DESC, pc.sort_order ASC, c.id ASC, cnt.id DESC`,
+      [cleanOrg, Number(pageRouteId), cleanOrg]
     );
     return rows;
   },

@@ -333,6 +333,7 @@ class UiLayoutService {
 
     const components = {};
     for (const r of rows) {
+      if (components[r.component_key]) continue;
       let parsed = null;
       try {
         parsed = typeof r.content_json === 'string' ? JSON.parse(r.content_json) : r.content_json;

@@ -91,11 +91,12 @@ class ReleaseSyncService {
   async getReadyToLiveItems(orgCode) {
     const cleanOrg = String(orgCode || '').trim();
     const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
-    const orgWhere = isAll ? '' : 'AND LOWER(org_code) = LOWER(?)';
-    const orgWhereC = isAll ? '' : 'AND LOWER(c.org_code) = LOWER(?)';
-    const orgWhereP = isAll ? '' : 'AND LOWER(p.org_code) = LOWER(?)';
-    const orgWhereCnt = isAll ? '' : 'AND LOWER(cnt.org_code) = LOWER(?)';
-    const params = isAll ? [] : [cleanOrg];
+    const isTaitonFamily = ['tait', 'taiton', 'org_taiton'].includes(cleanOrg.toLowerCase());
+    const orgWhere = isAll ? '' : isTaitonFamily ? "AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(org_code) = LOWER(?)';
+    const orgWhereC = isAll ? '' : isTaitonFamily ? "AND LOWER(c.org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(c.org_code) = LOWER(?)';
+    const orgWhereP = isAll ? '' : isTaitonFamily ? "AND LOWER(p.org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(p.org_code) = LOWER(?)';
+    const orgWhereCnt = isAll ? '' : isTaitonFamily ? "AND LOWER(cnt.org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(cnt.org_code) = LOWER(?)';
+    const params = (isAll || isTaitonFamily) ? [] : [cleanOrg];
     const syncStatuses = "('ready_to_live', 'approved', 'inactive', 'deleted', 'archived')";
 
     // 1. Categories

@@ -684,7 +684,7 @@ async function ensureSchema() {
           component_id bigint(20) unsigned NOT NULL,
           active_template_id bigint(20) unsigned NOT NULL,
           sort_order int(11) NOT NULL DEFAULT 0,
-          status enum('draft','pending_approval','approved','live','inactive') NOT NULL DEFAULT 'draft',
+          status enum('draft','pending_approval','approved','ready_to_live','live','inactive','archived') NOT NULL DEFAULT 'draft',
           content_version int(11) NOT NULL DEFAULT 1,
           created_at timestamp NOT NULL DEFAULT current_timestamp(),
           updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -709,7 +709,7 @@ async function ensureSchema() {
           template_id bigint(20) unsigned NOT NULL,
           content_json longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL CHECK (json_valid(content_json)),
           content_version int(11) NOT NULL DEFAULT 1,
-          status enum('draft','pending_approval','approved','live','archived') NOT NULL DEFAULT 'draft',
+          status enum('draft','pending_approval','approved','ready_to_live','live','archived') NOT NULL DEFAULT 'draft',
           updated_by bigint(20) unsigned DEFAULT NULL,
           created_at timestamp NOT NULL DEFAULT current_timestamp(),
           updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -819,6 +819,16 @@ async function ensureSchema() {
           KEY ix_testi_org_status (org_code, status)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
       `);
+
+      // Ensure tb_ui_page_components and tb_ui_component_content support ready_to_live status (prevent silent '' enum truncation)
+      try { await connection.query(`ALTER TABLE tb_ui_page_components MODIFY COLUMN status ENUM('draft','pending_approval','approved','ready_to_live','live','inactive','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+      try { await connection.query(`ALTER TABLE tb_ui_component_content MODIFY COLUMN status ENUM('draft','pending_approval','approved','ready_to_live','live','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+      try { await connection.query(`UPDATE tb_ui_page_components SET status = 'ready_to_live' WHERE status = ''`); } catch (e) { }
+      try { await connection.query(`UPDATE tb_ui_component_content SET status = 'ready_to_live' WHERE status = ''`); } catch (e) { }
+      if (prodPool) {
+        try { await prodPool.query(`ALTER TABLE tb_ui_page_components MODIFY COLUMN status ENUM('draft','pending_approval','approved','ready_to_live','live','inactive','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+        try { await prodPool.query(`ALTER TABLE tb_ui_component_content MODIFY COLUMN status ENUM('draft','pending_approval','approved','ready_to_live','live','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+      }
 
       // Seed UI Layouts routes, components, and templates
       const { seedUiLayouts } = require('./seedUiLayouts');

@@ -4,7 +4,7 @@ const PRODUCT_QUERIES = require('../queries/product.queries');
 class ProductService {
   async getProducts(orgCode) {
     const cleanOrg = orgCode ?? null;
-    const [rows] = await pool.execute(PRODUCT_QUERIES.GET_ALL_PRODUCTS, [cleanOrg, cleanOrg]);
+    const [rows] = await pool.execute(PRODUCT_QUERIES.GET_ALL_PRODUCTS, [cleanOrg, cleanOrg || '', cleanOrg]);
     return rows;
   }
 

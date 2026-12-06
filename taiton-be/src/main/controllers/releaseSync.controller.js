@@ -1,10 +1,19 @@
 const releaseSyncService = require('../services/releaseSync.service');
 
+function resolveReleaseOrg(req, source = 'query') {
+  const raw = source === 'body'
+    ? (req.body.org_code || req.user?.org_code)
+    : (req.query.org_code || req.user?.org_code);
+  if (!raw) return raw;
+  const s = String(raw).trim();
+  return s.toLowerCase() === 'techtrole' ? 'tait' : s;
+}
+
 class ReleaseSyncController {
   // GET /cpanel-api/release/ready-items
   async getReadyItems(req, res) {
     try {
-      const orgCode = req.query.org_code || req.user?.org_code;
+      const orgCode = resolveReleaseOrg(req, 'query');
       const result = await releaseSyncService.getReadyToLiveItems(orgCode);
       return res.status(200).json({
         success: true,
@@ -23,7 +32,7 @@ class ReleaseSyncController {
   // POST /cpanel-api/release/go-live
   async goLive(req, res) {
     try {
-      const orgCode = req.body.org_code || req.user?.org_code;
+      const orgCode = resolveReleaseOrg(req, 'body');
       const userId = req.user?.id || 0;
       const userName = req.user?.full_name || req.user?.name || 'Organization Admin';
       const releaseNote = req.body.release_note || req.body.releaseNote || '';
@@ -57,7 +66,7 @@ class ReleaseSyncController {
   // POST /cpanel-api/release/rollback
   async rollback(req, res) {
     try {
-      const orgCode = req.body.org_code || req.user?.org_code;
+      const orgCode = resolveReleaseOrg(req, 'body');
       const userId = req.user?.id || 0;
       const userName = req.user?.full_name || req.user?.name || 'Organization Admin';
       const batchId = req.body.batch_id || req.body.batchId || null;
@@ -89,7 +98,7 @@ class ReleaseSyncController {
   // GET /cpanel-api/release/history
   async getHistory(req, res) {
     try {
-      const orgCode = req.query.org_code || req.user?.org_code;
+      const orgCode = resolveReleaseOrg(req, 'query');
       const history = await releaseSyncService.getReleaseHistory(orgCode);
       return res.status(200).json({
         success: true,
@@ -108,7 +117,7 @@ class ReleaseSyncController {
   // GET /cpanel-api/release/status
   async getStatus(req, res) {
     try {
-      const orgCode = req.query.org_code || req.user?.org_code;
+      const orgCode = resolveReleaseOrg(req, 'query');
       const status = await releaseSyncService.getLiveStatus(orgCode);
       return res.status(200).json({
         success: true,
@@ -127,7 +136,7 @@ class ReleaseSyncController {
   // GET /cpanel-api/release/last-batch-items
   async getLastBatchItems(req, res) {
     try {
-      const orgCode = req.query.org_code || req.user?.org_code;
+      const orgCode = resolveReleaseOrg(req, 'query');
       const data = await releaseSyncService.getLastReleaseItems(orgCode);
       return res.status(200).json({
         success: true,

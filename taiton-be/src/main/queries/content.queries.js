@@ -9,7 +9,7 @@ const CONTENT_QUERIES = {
            c.primary_image, c.post_content
     FROM tb_web_blogs b
     LEFT JOIN tb_web_blog_content c ON b.id = c.blog_id
-    WHERE (LOWER(b.org_code) = LOWER(?) OR ? IS NULL) AND b.status != 'archived'
+    WHERE (LOWER(b.org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(b.org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) AND b.status != 'archived'
     ORDER BY b.id DESC
   `,
 

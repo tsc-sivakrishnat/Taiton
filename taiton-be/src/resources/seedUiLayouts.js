@@ -24,6 +24,7 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
     // 1. Ensure Web Routes in tb_config_routes
     const targetRoutes = [
       { page: 'Index Page', route: '/' },
+      { page: 'Blogs Page', route: '/blogs' },
       { page: 'Awards and Achievements', route: '/awards' },
       { page: 'Exhibitions and Events', route: '/events' },
       { page: 'AboutUs Page', route: '/about-us' },
@@ -73,6 +74,11 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
       `SELECT id FROM tb_config_routes WHERE type = 'web' AND (route = '/videos' OR LOWER(page) LIKE '%video%') LIMIT 1`
     );
     const videosRouteId = videosRouteRows[0]?.id || 39;
+
+    const [blogsRouteRows] = await connection.query(
+      `SELECT id FROM tb_config_routes WHERE type = 'web' AND (route = '/blogs' OR LOWER(page) LIKE '%blog%') LIMIT 1`
+    );
+    const blogsRouteId = blogsRouteRows[0]?.id || 25;
 
     // 2. Define Components & Templates Structure
     const componentDefs = [
@@ -348,6 +354,31 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
                 members: [
                   { id: 1, name: 'Executive Leadership', designation: 'Managing Director', image: '/images/team/member1.webp' },
                 ],
+              },
+            },
+          ]
+        : []),
+
+      // === Blogs Page Components ===
+      ...(blogsRouteId
+        ? [
+            {
+              pageRouteId: blogsRouteId,
+              componentKey: 'blogs-page-hero',
+              label: 'Blogs Hero & Featured Post',
+              sortOrder: 1,
+              templates: [
+                {
+                  templateKey: 'blogs-hero-featured',
+                  label: 'Blogs Banner + Featured Article',
+                  schema: { type: 'blogs-hero' },
+                },
+              ],
+              defaultConfig: {
+                layoutId: 'blogs-hero-featured',
+                backgroundImage: '',
+                featuredBlogId: null,
+                featuredBlog: null,
               },
             },
           ]

@@ -1,10 +1,17 @@
 const productService = require('../services/product.service');
 
+function resolveProductOrg(req) {
+  const raw = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+  if (!raw) return null;
+  const s = String(raw).trim();
+  return s.toLowerCase() === 'techtrole' ? 'tait' : s;
+}
+
 class ProductController {
   // GET /cpanel-api/getProducts
   async getProducts(req, res) {
     try {
-      const orgCode = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+      const orgCode = resolveProductOrg(req);
       const products = await productService.getProducts(orgCode);
       return res.status(200).json({
         success: true,
@@ -24,7 +31,7 @@ class ProductController {
   async getProductById(req, res) {
     try {
       const { id } = req.params;
-      const orgCode = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+      const orgCode = resolveProductOrg(req);
       const product = await productService.getProductById(id, orgCode);
       if (!product) {
         return res.status(404).json({

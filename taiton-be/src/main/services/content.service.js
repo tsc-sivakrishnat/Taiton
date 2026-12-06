@@ -5,7 +5,7 @@ class ContentService {
   // Blogs
   async getBlogs(orgCode) {
     const cleanOrg = orgCode ?? null;
-    const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_BLOGS, [cleanOrg, cleanOrg]);
+    const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_BLOGS, [cleanOrg, cleanOrg || '', cleanOrg]);
     return rows;
   }
 
