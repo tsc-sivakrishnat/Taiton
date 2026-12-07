@@ -6,7 +6,19 @@ class ContentService {
   async getBlogs(orgCode) {
     const cleanOrg = orgCode ?? null;
     const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_BLOGS, [cleanOrg, cleanOrg || '', cleanOrg]);
-    return rows;
+    return rows.map((r) => {
+      let parsedLocation = r.location || '';
+      if (!parsedLocation && r.post_content && typeof r.post_content === 'string' && r.post_content.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(r.post_content);
+          parsedLocation = parsed.location || parsed.project_location || '';
+        } catch (_) {}
+      }
+      return {
+        ...r,
+        location: parsedLocation || '',
+      };
+    });
   }
 
   async getBlogById(id, orgCode) {

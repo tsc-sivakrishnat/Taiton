@@ -1023,6 +1023,33 @@ class ReleaseSyncService {
             row.content_version || 1,
           ]
         );
+
+        // Sync commons colors swatch hex codes to web_schema so variant colors stay accurate
+        try {
+          await prodPool.query(`
+            CREATE TABLE IF NOT EXISTS tb_pdt_commons_colors (
+              id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+              org_code varchar(40) NOT NULL DEFAULT 'taiton',
+              name varchar(100) NOT NULL,
+              image_url varchar(500) DEFAULT NULL,
+              hex_code varchar(30) DEFAULT NULL,
+              created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+          `);
+          const [cRows] = await pool.query(`SELECT id, org_code, name, image_url, hex_code FROM tb_pdt_commons_colors`);
+          for (const cc of cRows) {
+            await prodPool.query(
+              `INSERT INTO tb_pdt_commons_colors (id, org_code, name, image_url, hex_code)
+               VALUES (?, ?, ?, ?, ?)
+               ON DUPLICATE KEY UPDATE org_code = VALUES(org_code), name = VALUES(name), image_url = VALUES(image_url), hex_code = VALUES(hex_code)`,
+              [cc.id, cc.org_code || 'taiton', cc.name, cc.image_url || null, cc.hex_code || null]
+            );
+          }
+        } catch (ccErr) {
+          console.warn('[ReleaseSyncService] Commons colors sync warning:', ccErr.message);
+        }
       } else if (tableName === 'tb_web_blogs') {
         const blogDesc = row.description !== undefined && row.description !== null
           ? String(row.description).slice(0, 500)
