@@ -57,15 +57,15 @@ const CONTENT_QUERIES = {
 
   // Catalogs
   GET_ALL_CATALOGS: `
-    SELECT id, org_code, name, category, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, created_at, updated_at
+    SELECT id, org_code, name, category, edition, page_count, updated_badge, summary, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, created_at, updated_at
     FROM tb_web_catalogs
-    WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'archived'
+    WHERE (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) AND status != 'archived'
     ORDER BY id DESC
   `,
 
   INSERT_CATALOG: `
-    INSERT INTO tb_web_catalogs (org_code, name, category, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO tb_web_catalogs (org_code, name, category, edition, page_count, updated_badge, summary, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `,
 
   DELETE_CATALOG: `

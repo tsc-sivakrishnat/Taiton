@@ -132,18 +132,50 @@ class ContentService {
     return result.affectedRows > 0;
   }
 
+  async ensureCatalogColumns() {
+    if (this._catalogColsReady) return;
+    const colsToEnsure = [
+      ['edition', 'VARCHAR(120) NULL'],
+      ['page_count', 'VARCHAR(120) NULL'],
+      ['updated_badge', 'VARCHAR(120) NULL'],
+      ['summary', 'TEXT NULL'],
+    ];
+    let allOk = true;
+    try {
+      const [existingCols] = await pool.query('SHOW COLUMNS FROM `tb_web_catalogs`');
+      const existingSet = new Set((existingCols || []).map((r) => String(r.Field || '').toLowerCase()));
+      for (const [col, def] of colsToEnsure) {
+        if (!existingSet.has(col.toLowerCase())) {
+          await pool.query(`ALTER TABLE \`tb_web_catalogs\` ADD COLUMN \`${col}\` ${def}`);
+        }
+      }
+    } catch (e) {
+      allOk = false;
+      console.warn('[ContentService.ensureCatalogColumns]:', e.message);
+    }
+    if (allOk) {
+      this._catalogColsReady = true;
+    }
+  }
+
   // Catalogs
   async getCatalogs(orgCode) {
+    await this.ensureCatalogColumns();
     const cleanOrg = orgCode ?? null;
-    const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_CATALOGS, [cleanOrg, cleanOrg]);
+    const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_CATALOGS, [cleanOrg, cleanOrg, cleanOrg]);
     return rows;
   }
 
   async createCatalog(orgCode, data) {
+    await this.ensureCatalogColumns();
     const cleanOrg = orgCode ?? null;
     const {
       name,
       category = null,
+      edition = null,
+      page_count = null,
+      updated_badge = null,
+      summary = null,
       file_url = '#',
       file_url_priced = null,
       thumbnail_img = null,
@@ -160,6 +192,10 @@ class ContentService {
       cleanOrg,
       name,
       category,
+      edition || null,
+      page_count || null,
+      updated_badge || null,
+      summary || null,
       file_url,
       file_url_priced,
       thumbnail_img,

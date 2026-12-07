@@ -69,20 +69,67 @@ class ReleaseSyncService {
     }
   }
 
-  async ensureProdCatalogsColumns() {
-    if (this._prodCatalogHasPricedCol === true) return true;
-    try {
-      const [cols] = await prodPool.query("SHOW COLUMNS FROM tb_web_catalogs LIKE 'file_url_priced'");
-      if (cols.length > 0) {
-        this._prodCatalogHasPricedCol = true;
-        return true;
+  async ensureColorSyncColumns() {
+    if (this._colorSyncColsReady) return;
+    const ensureOnPool = async (targetPool, label) => {
+      const checks = [
+        ['tb_pdt_commons_colors', 'status', "VARCHAR(30) NOT NULL DEFAULT 'ready_to_live'"],
+        ['tb_pdt_products', 'colour_ids', 'TEXT NULL'],
+        ['tb_pdt_products', 'default_colour_id', 'BIGINT UNSIGNED NULL'],
+      ];
+      for (const [table, col, def] of checks) {
+        try {
+          const [rows] = await targetPool.query(`SHOW COLUMNS FROM \`${table}\``);
+          const exists = Array.isArray(rows) && rows.some((r) => String(r.Field || '').toLowerCase() === col.toLowerCase());
+          if (!exists) {
+            await targetPool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${col}\` ${def}`);
+          }
+        } catch (e) {
+          console.warn(`[ReleaseSyncService.ensureColorSyncColumns] ${label}.${table}.${col}:`, e.message);
+        }
       }
-      await prodPool.query('ALTER TABLE tb_web_catalogs ADD COLUMN file_url_priced VARCHAR(500) NULL AFTER file_url');
-      this._prodCatalogHasPricedCol = true;
+    };
+    try {
+      await prodPool.query(`
+        CREATE TABLE IF NOT EXISTS tb_pdt_commons_colors (
+          id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+          org_code varchar(40) NOT NULL DEFAULT 'taiton',
+          name varchar(100) NOT NULL,
+          image_url varchar(500) DEFAULT NULL,
+          hex_code varchar(30) DEFAULT NULL,
+          status varchar(30) NOT NULL DEFAULT 'live',
+          created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+    } catch (e) { }
+    await ensureOnPool(pool, 'cpanel');
+    await ensureOnPool(prodPool, 'web');
+    this._colorSyncColsReady = true;
+  }
+
+  async ensureProdCatalogsColumns() {
+    if (this._prodCatalogColsReady === true) return true;
+    try {
+      const cols = [
+        ['file_url_priced', 'VARCHAR(500) NULL'],
+        ['edition', 'VARCHAR(120) NULL'],
+        ['page_count', 'VARCHAR(120) NULL'],
+        ['updated_badge', 'VARCHAR(120) NULL'],
+      ];
+      const [existingCols] = await prodPool.query('SHOW COLUMNS FROM `tb_web_catalogs`');
+      const existingSet = new Set((existingCols || []).map((r) => String(r.Field || '').toLowerCase()));
+      for (const [colName, colDef] of cols) {
+        if (!existingSet.has(colName.toLowerCase())) {
+          await prodPool.query(`ALTER TABLE \`tb_web_catalogs\` ADD COLUMN \`${colName}\` ${colDef}`);
+        }
+      }
+      this._prodCatalogColsReady = true;
       return true;
     } catch (e) {
-      console.warn('[ReleaseSyncService] Could not add file_url_priced to web_schema.tb_web_catalogs:', e.message);
-      this._prodCatalogHasPricedCol = false;
+      console.warn('[ReleaseSyncService] Could not add metadata columns to web_schema.tb_web_catalogs:', e.message);
+      this._prodCatalogColsReady = false;
       return false;
     }
   }
@@ -262,11 +309,25 @@ class ReleaseSyncService {
       }
     } catch (e) { }
 
+    // 14. Commons Colors
+    let commonsColors = [];
+    try {
+      await this.ensureColorSyncColumns();
+      const [ccRows] = await pool.query(
+        `SELECT id, org_code, name, CONCAT('Hex: ', COALESCE(hex_code, 'N/A')) as summary, 'commons_color' as type, status, updated_at, 1 as content_version
+         FROM tb_pdt_commons_colors
+         WHERE status IN ${syncStatuses} ${orgWhere}`,
+        params
+      );
+      commonsColors = ccRows;
+    } catch (e) { }
+
     const rawList = [
       ...categories,
       ...subcategories,
       ...products,
       ...variants,
+      ...commonsColors,
       ...blogs,
       ...careers,
       ...catalogs,
@@ -339,6 +400,7 @@ class ReleaseSyncService {
       uiLayouts: byType('ui_layout'),
       spaces: byType('space'),
       videos: byType('video'),
+      commonsColors: byType('commons_color'),
       siteSettings: byType('site_setting'),
       site_settings: byType('site_setting'),
       allItems,
@@ -352,6 +414,7 @@ class ReleaseSyncService {
       product: 'tb_pdt_products',
       product_info: 'tb_pdt_product_info',
       variant: 'tb_pdt_variants',
+      commons_color: 'tb_pdt_commons_colors',
       blog: 'tb_web_blogs',
       blog_content: 'tb_web_blog_content',
       career: 'tb_web_careers',
@@ -466,6 +529,7 @@ class ReleaseSyncService {
       subcategory: 0,
       product: 0,
       variant: 0,
+      commons_color: 0,
       blog: 0,
       career: 0,
       catalog: 0,
@@ -895,6 +959,7 @@ class ReleaseSyncService {
           [row.id, row.cat_id, row.sub_category, row.img || null, prodStatus, row.content_version || 1]
         );
       } else if (tableName === 'tb_pdt_products') {
+        await this.ensureColorSyncColumns();
         if (row.parent_id) {
           await this.ensureCategoryInProduction(row.parent_id, recordOrg);
         }
@@ -903,8 +968,8 @@ class ReleaseSyncService {
         }
 
         await prodPool.query(
-          `INSERT INTO tb_pdt_products (id, org_code, parent_id, sub_id, pdt_code, product, primary_img, brand, default_colour, colours, url_slug, sort_order, status, content_version, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          `INSERT INTO tb_pdt_products (id, org_code, parent_id, sub_id, pdt_code, product, primary_img, brand, default_colour, default_colour_id, colours, colour_ids, url_slug, sort_order, status, content_version, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
              org_code = VALUES(org_code),
              parent_id = VALUES(parent_id),
@@ -914,7 +979,9 @@ class ReleaseSyncService {
              primary_img = VALUES(primary_img),
              brand = VALUES(brand),
              default_colour = VALUES(default_colour),
+             default_colour_id = VALUES(default_colour_id),
              colours = VALUES(colours),
+             colour_ids = VALUES(colour_ids),
              url_slug = VALUES(url_slug),
              sort_order = VALUES(sort_order),
              status = VALUES(status),
@@ -930,7 +997,9 @@ class ReleaseSyncService {
             safeSqlJson(row.primary_img),
             row.brand || null,
             row.default_colour || null,
+            row.default_colour_id || null,
             safeSqlJson(row.colours),
+            safeSqlJson(row.colour_ids),
             row.url_slug || null,
             row.sort_order || row.id,
             prodStatus,
@@ -1050,6 +1119,48 @@ class ReleaseSyncService {
         } catch (ccErr) {
           console.warn('[ReleaseSyncService] Commons colors sync warning:', ccErr.message);
         }
+      } else if (tableName === 'tb_pdt_commons_colors') {
+        await this.ensureColorSyncColumns();
+        await prodPool.query(
+          `INSERT INTO tb_pdt_commons_colors (id, org_code, name, image_url, hex_code, status)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE org_code = VALUES(org_code), name = VALUES(name), image_url = VALUES(image_url), hex_code = VALUES(hex_code), status = VALUES(status)`,
+          [row.id, recordOrg, row.name || '', row.image_url || null, row.hex_code || null, prodStatus]
+        );
+        // Propagate updated color name/ID across already-synced products in web_schema
+        try {
+          const numColorId = Number(row.id);
+          const nextColorName = String(row.name || '').trim();
+          const [cpanelLinkedProducts] = await pool.query(
+            `SELECT id, default_colour, default_colour_id, colours, colour_ids FROM tb_pdt_products WHERE status != 'deleted'`
+          );
+          for (const cpP of cpanelLinkedProducts) {
+            const ids = (() => {
+              try {
+                const parsed = typeof cpP.colour_ids === 'string' ? JSON.parse(cpP.colour_ids) : cpP.colour_ids;
+                return Array.isArray(parsed) ? parsed.map(Number) : [];
+              } catch { return []; }
+            })();
+            if (ids.includes(numColorId) || Number(cpP.default_colour_id) === numColorId) {
+              await prodPool.query(
+                `UPDATE tb_pdt_products SET default_colour = ?, default_colour_id = ?, colours = ?, colour_ids = ?, synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
+                [cpP.default_colour, cpP.default_colour_id, cpP.colours, cpP.colour_ids, cpP.id]
+              );
+              await prodPool.query(
+                `UPDATE tb_pdt_product_info SET default_colour = ?, colours = ?, synced_at = CURRENT_TIMESTAMP WHERE pdt_id = ?`,
+                [cpP.default_colour, cpP.colours, cpP.id]
+              );
+            }
+          }
+          if (nextColorName) {
+            await prodPool.query(
+              `UPDATE tb_pdt_variants SET colour = ? WHERE LOWER(TRIM(colour)) = LOWER(?)`,
+              [nextColorName, nextColorName]
+            );
+          }
+        } catch (propErr) {
+          console.warn('[ReleaseSyncService] Commons color product propagation warning:', propErr.message);
+        }
       } else if (tableName === 'tb_web_blogs') {
         const blogDesc = row.description !== undefined && row.description !== null
           ? String(row.description).slice(0, 500)
@@ -1128,12 +1239,15 @@ class ReleaseSyncService {
         const hasPricedCol = await this.ensureProdCatalogsColumns();
         if (hasPricedCol) {
           await prodPool.query(
-            `INSERT INTO tb_web_catalogs (id, org_code, name, category, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            `INSERT INTO tb_web_catalogs (id, org_code, name, category, edition, page_count, updated_badge, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
              ON DUPLICATE KEY UPDATE 
                org_code = VALUES(org_code),
                name = VALUES(name),
                category = VALUES(category),
+               edition = VALUES(edition),
+               page_count = VALUES(page_count),
+               updated_badge = VALUES(updated_badge),
                file_url = VALUES(file_url),
                file_url_priced = VALUES(file_url_priced),
                thumbnail_img = VALUES(thumbnail_img),
@@ -1151,6 +1265,9 @@ class ReleaseSyncService {
               recordOrg,
               row.name || '',
               row.category || null,
+              row.edition || null,
+              row.page_count || null,
+              row.updated_badge || null,
               row.file_url || '',
               row.file_url_priced || null,
               safeSqlJson(row.thumbnail_img),
@@ -1673,6 +1790,48 @@ class ReleaseSyncService {
           `UPDATE tb_pdt_variants SET pdt_id = ?, var_code = ?, name = ?, colour = ?, price = ?, sku = ?, primary_img = ?, imgs = ?, status = ?, content_version = ? WHERE id = ?`,
           [prev.pdt_id, prev.var_code, prev.name, prev.colour || null, prev.price || 0, prev.sku || '', safeSqlJson(prev.primary_img), safeSqlJson(prev.imgs), prev.status || 'live', prev.content_version || 1, recordId]
         );
+      } else if (tableName === 'tb_pdt_commons_colors') {
+        await this.ensureColorSyncColumns();
+        await prodPool.query(
+          `INSERT INTO tb_pdt_commons_colors (id, org_code, name, image_url, hex_code, status)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE org_code = VALUES(org_code), name = VALUES(name), image_url = VALUES(image_url), hex_code = VALUES(hex_code), status = VALUES(status)`,
+          [row.id, recordOrg, row.name || '', row.image_url || null, row.hex_code || null, prodStatus]
+        );
+        // Propagate updated color name/ID across already-synced products in web_schema
+        try {
+          const numColorId = Number(row.id);
+          const nextColorName = String(row.name || '').trim();
+          const [cpanelLinkedProducts] = await pool.query(
+            `SELECT id, default_colour, default_colour_id, colours, colour_ids FROM tb_pdt_products WHERE status != 'deleted'`
+          );
+          for (const cpP of cpanelLinkedProducts) {
+            const ids = (() => {
+              try {
+                const parsed = typeof cpP.colour_ids === 'string' ? JSON.parse(cpP.colour_ids) : cpP.colour_ids;
+                return Array.isArray(parsed) ? parsed.map(Number) : [];
+              } catch { return []; }
+            })();
+            if (ids.includes(numColorId) || Number(cpP.default_colour_id) === numColorId) {
+              await prodPool.query(
+                `UPDATE tb_pdt_products SET default_colour = ?, default_colour_id = ?, colours = ?, colour_ids = ?, synced_at = CURRENT_TIMESTAMP WHERE id = ?`,
+                [cpP.default_colour, cpP.default_colour_id, cpP.colours, cpP.colour_ids, cpP.id]
+              );
+              await prodPool.query(
+                `UPDATE tb_pdt_product_info SET default_colour = ?, colours = ?, synced_at = CURRENT_TIMESTAMP WHERE pdt_id = ?`,
+                [cpP.default_colour, cpP.colours, cpP.id]
+              );
+            }
+          }
+          if (nextColorName) {
+            await prodPool.query(
+              `UPDATE tb_pdt_variants SET colour = ? WHERE LOWER(TRIM(colour)) = LOWER(?)`,
+              [nextColorName, nextColorName]
+            );
+          }
+        } catch (propErr) {
+          console.warn('[ReleaseSyncService] Commons color product propagation warning:', propErr.message);
+        }
       } else if (tableName === 'tb_web_blogs') {
         await prodPool.query(
           `UPDATE tb_web_blogs SET org_code = ?, title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, content_version = ? WHERE id = ?`,

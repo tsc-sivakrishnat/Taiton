@@ -8,6 +8,90 @@ const { logAudit } = require('../utils/auditLogger');
 
 const jwt = require('jsonwebtoken');
 
+let _colorColsReady = false;
+async function ensureColorSchemaColumns() {
+  if (_colorColsReady) return;
+  const alters = [
+    ['tb_pdt_commons_colors', 'status', "VARCHAR(30) NOT NULL DEFAULT 'ready_to_live'"],
+    ['tb_pdt_products', 'colour_ids', 'TEXT NULL'],
+    ['tb_pdt_products', 'default_colour_id', 'BIGINT UNSIGNED NULL'],
+  ];
+  let allOk = true;
+  for (const [table, col, def] of alters) {
+    try {
+      const [rows] = await pool.query(`SHOW COLUMNS FROM \`${table}\``);
+      const exists = Array.isArray(rows) && rows.some((r) => String(r.Field || '').toLowerCase() === col.toLowerCase());
+      if (!exists) {
+        await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${col}\` ${def}`);
+      }
+    } catch (e) {
+      allOk = false;
+      console.warn(`[ensureColorSchemaColumns] ${table}.${col}:`, e.message);
+    }
+  }
+  if (allOk) _colorColsReady = true;
+}
+
+async function resolveCommonsColorIdsAndNames(orgCode, { colourIdsInput, coloursInput, defaultColourInput, defaultColourIdInput } = {}) {
+  await ensureColorSchemaColumns();
+  const [commonsRows] = await pool.execute(
+    'SELECT id, name, hex_code, image_url FROM tb_pdt_commons_colors WHERE LOWER(org_code) = LOWER(?)',
+    [orgCode]
+  );
+  const byId = new Map(commonsRows.map((c) => [Number(c.id), c]));
+  const byName = new Map(commonsRows.map((c) => [String(c.name || '').trim().toLowerCase(), c]));
+
+  const parsedIds = Array.isArray(colourIdsInput)
+    ? colourIdsInput.map(Number).filter((n) => !isNaN(n) && n > 0)
+    : [];
+  const parsedNames = Array.isArray(coloursInput)
+    ? coloursInput.map((n) => String(n || '').trim()).filter(Boolean)
+    : [];
+
+  const finalIds = [];
+  const finalNames = [];
+  const seenNames = new Set();
+
+  for (const cid of parsedIds) {
+    if (!finalIds.includes(cid)) finalIds.push(cid);
+    const hit = byId.get(cid);
+    if (hit && !seenNames.has(hit.name.toLowerCase())) {
+      seenNames.add(hit.name.toLowerCase());
+      finalNames.push(hit.name);
+    }
+  }
+  for (const cname of parsedNames) {
+    const hit = byName.get(cname.toLowerCase());
+    if (hit) {
+      if (!finalIds.includes(Number(hit.id))) finalIds.push(Number(hit.id));
+      if (!seenNames.has(hit.name.toLowerCase())) {
+        seenNames.add(hit.name.toLowerCase());
+        finalNames.push(hit.name);
+      }
+    } else if (!seenNames.has(cname.toLowerCase())) {
+      seenNames.add(cname.toLowerCase());
+      finalNames.push(cname);
+    }
+  }
+
+  let finalDefaultId = Number(defaultColourIdInput) || null;
+  let finalDefaultName = defaultColourInput ? String(defaultColourInput).trim() : null;
+  if (finalDefaultId && byId.has(finalDefaultId)) {
+    finalDefaultName = byId.get(finalDefaultId).name;
+  } else if (finalDefaultName && byName.has(finalDefaultName.toLowerCase())) {
+    const hit = byName.get(finalDefaultName.toLowerCase());
+    finalDefaultId = Number(hit.id);
+    finalDefaultName = hit.name;
+  }
+
+  return {
+    colourIds: finalIds,
+    colours: finalNames,
+    defaultColourId: finalDefaultId,
+    defaultColour: finalDefaultName,
+  };
+}
+
 function extractUserFromReq(req) {
   if (req?.user) return req.user;
   const authHeader = req?.headers?.authorization;
@@ -1114,41 +1198,46 @@ class ContentController {
       }
 
       if (cleanType === 'catalogs' || cleanType === 'catalog') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_catalogs WHERE id = ? AND org_code = ?`, [numId, orgCode]);
+        await contentService.ensureCatalogColumns();
+        const [rows] = await pool.execute(
+          `SELECT * FROM tb_web_catalogs WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL)`,
+          [numId, orgCode, orgCode, orgCode]
+        );
         if (rows.length === 0) return res.status(404).json({ success: false, message: `Catalog #${id} not found` });
         const r = rows[0];
 
         let s = {};
         try {
           const [seoRows] = await pool.execute(
-            `SELECT * FROM tb_web_seo WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'catalog%' OR route_ext LIKE 'cat%'))) AND LOWER(org_code) = LOWER(?) ORDER BY id DESC LIMIT 1`,
-            [`catalog-${r.id}`, String(r.id), r.name, orgCode]
+            `SELECT * FROM tb_web_seo WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'catalog%' OR route_ext LIKE 'cat%'))) AND (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) ORDER BY id DESC LIMIT 1`,
+            [`catalog-${r.id}`, String(r.id), r.name, orgCode, orgCode, orgCode]
           );
           s = seoRows[0] || {};
         } catch (e) { }
 
         const payload = {
+          ...r,
           catalog_id: `cat-${r.id}`,
           catalog_name: r.name,
           category: r.category,
-          edition: r.edition || '2026 Edition',
-          page_count: r.page_count || '120 Pages',
-          updated_badge: r.updated_badge || 'Updated 2026',
-          file_url: r.file_url,
-          thumbnail_img: r.thumbnail_img,
+          edition: r.edition || '',
+          page_count: r.page_count || '',
+          updated_badge: r.updated_badge || '',
+          file_url: r.file_url === '#' ? '' : (r.file_url || ''),
+          file_url_priced: r.file_url_priced === '#' ? '' : (r.file_url_priced || ''),
+          thumbnail_img: r.thumbnail_img || '',
           image_alt_text: s.img_alt || null,
-          summary: r.summary || r.category || r.name,
-          seo_meta_title: s.title || r.name,
-          seo_meta_description: s.description || r.summary || r.name,
-          focus_keyword: s.focus_keywords || null,
-          secondary_keywords: s.keywords || null,
-          canonical_url: s.canonical_url || null,
+          summary: r.summary || '',
+          seo_meta_title: s.title || r.name || '',
+          seo_meta_description: s.description || r.summary || '',
+          focus_keyword: s.focus_keywords || '',
+          secondary_keywords: s.keywords || '',
+          canonical_url: s.canonical_url || '',
           robots_tag: s.robot || 'index, follow',
-          og_title: s.og_title || s.title || null,
-          og_description: s.og_description || s.description || null,
-          og_image: s.og_image || r.thumbnail_img || null,
+          og_title: s.og_title || s.title || '',
+          og_description: s.og_description || s.description || '',
+          og_image: s.og_image || r.thumbnail_img || '',
           page_groups: safeJsonParse(r.page_groups, []),
-          ...r,
         };
 
         const item = {
@@ -1156,7 +1245,7 @@ class ContentController {
           orgCode: r.org_code,
           type: 'catalog',
           title: r.name,
-          summary: r.category || r.name,
+          summary: r.summary || r.category || r.name,
           status: r.status,
           payload,
           createdBy: r.created_by_name || r.createdBy || currentUser || 'Admin',
@@ -1319,14 +1408,34 @@ class ContentController {
       }
 
       if (type === 'product') {
+        await ensureColorSchemaColumns();
         const [rows] = await pool.execute(
-          `SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE (p.id = ? OR LOWER(p.product) = LOWER(?) OR LOWER(p.pdt_code) = LOWER(?)) AND p.status != 'deleted'`,
+          `SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.default_colour_id, p.colours, p.colour_ids, p.url_slug, p.status, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE (p.id = ? OR LOWER(p.product) = LOWER(?) OR LOWER(p.pdt_code) = LOWER(?)) AND p.status != 'deleted'`,
           [numId, cleanIdStr, cleanIdStr]
         );
         if (rows.length === 0) {
           return res.status(404).json({ success: false, message: `Product #${id} not found` });
         }
         const r = rows[0];
+        const parsedColourIds = safeJsonParse(r.colour_ids, []);
+        const parsedColourNames = safeJsonParse(r.colours, []);
+        let resolvedColours = Array.isArray(parsedColourNames) ? parsedColourNames : [];
+        let resolvedDefaultColour = r.default_colour || '';
+        let resolvedColourIds = Array.isArray(parsedColourIds) ? parsedColourIds.map(Number).filter((n) => !isNaN(n) && n > 0) : [];
+        try {
+          const [ccRows] = await pool.execute(
+            'SELECT id, name, hex_code, image_url FROM tb_pdt_commons_colors WHERE LOWER(org_code) = LOWER(?)',
+            [r.org_code || orgCode || 'taiton']
+          );
+          const ccById = new Map(ccRows.map((c) => [Number(c.id), c]));
+          if (resolvedColourIds.length > 0) {
+            const hydratedNames = resolvedColourIds.map((cid) => ccById.get(cid)?.name).filter(Boolean);
+            if (hydratedNames.length > 0) resolvedColours = hydratedNames;
+          }
+          if (r.default_colour_id && ccById.has(Number(r.default_colour_id))) {
+            resolvedDefaultColour = ccById.get(Number(r.default_colour_id)).name;
+          }
+        } catch (ccErr) { }
 
         let resolvedCatId = r.parent_id;
         let resolvedSubCatId = null;
@@ -1398,8 +1507,10 @@ class ContentController {
             discount: '',
             product_image: r.primary_img,
             brand: r.brand || '',
-            default_colour: r.default_colour || '',
-            colours: safeJsonParse(r.colours, []),
+            default_colour: resolvedDefaultColour,
+            default_colour_id: r.default_colour_id || null,
+            colours: resolvedColours,
+            colour_ids: resolvedColourIds,
             has_kits: Array.isArray(parsedKits) && parsedKits.length > 0 ? 'yes' : 'no',
             kits: Array.isArray(parsedKits) ? parsedKits : [],
             url_slug: r.url_slug || '',
@@ -1605,9 +1716,16 @@ class ContentController {
         }
 
       } else if (cleanType === 'catalogs' || cleanType === 'catalog') {
+        const cleanPageGroups = Array.isArray(payload?.page_groups)
+          ? payload.page_groups.filter((g) => g && (g.pageName || g.page_name || g.image1 || g.image_1 || g.image2 || g.image_2))
+          : payload?.page_groups || null;
         const catalogData = {
           name: title || payload?.catalog_name || payload?.name || 'Untitled Catalog',
           category: payload?.category || payload?.catalog_category || null,
+          edition: payload?.edition || null,
+          page_count: payload?.page_count || null,
+          updated_badge: payload?.updated_badge || null,
+          summary: payload?.summary !== undefined ? (payload.summary || null) : (summary || null),
           file_url: payload?.file_url || payload?.pdf_url || '#',
           file_url_priced: payload?.file_url_priced || payload?.file_url_price || payload?.file_url_with_price || null,
           thumbnail_img: payload?.thumbnail_img || payload?.thumbnail || payload?.cover_image || null,
@@ -1616,7 +1734,7 @@ class ContentController {
           page_name: payload?.page_name || payload?.label || null,
           image_1: payload?.image_1 || null,
           image_2: payload?.image_2 || null,
-          page_groups: payload?.page_groups || null,
+          page_groups: Array.isArray(cleanPageGroups) && cleanPageGroups.length > 0 ? cleanPageGroups : null,
           status,
         };
         const created = await contentService.createCatalog(orgCode, catalogData);
@@ -1731,12 +1849,21 @@ class ContentController {
         });
 
       } else if (type === 'product') {
+        await ensureColorSchemaColumns();
         const parentId = Number(payload?.parent_id || payload?.sub_sub_cat_id || payload?.sub_cat_id || payload?.cat_id) || 1;
         const pdtCode = String(payload?.productCode || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
         const primaryImg = payload?.product_image || null;
         const brand = payload?.brand || payload?.product_brand || null;
-        const defaultColour = payload?.default_colour || payload?.primary_colour || null;
-        const coloursStr = payload?.colours ? (typeof payload.colours === 'object' ? JSON.stringify(payload.colours) : String(payload.colours)) : null;
+        const resolvedColorData = await resolveCommonsColorIdsAndNames(orgCode, {
+          colourIdsInput: payload?.colour_ids,
+          coloursInput: payload?.colours,
+          defaultColourInput: payload?.default_colour || payload?.primary_colour || null,
+          defaultColourIdInput: payload?.default_colour_id || null,
+        });
+        const defaultColour = resolvedColorData.defaultColour;
+        const defaultColourId = resolvedColorData.defaultColourId;
+        const coloursStr = resolvedColorData.colours.length > 0 ? JSON.stringify(resolvedColorData.colours) : null;
+        const colourIdsStr = resolvedColorData.colourIds.length > 0 ? JSON.stringify(resolvedColorData.colourIds) : null;
         const kitsStr = payload?.kits ? (typeof payload.kits === 'object' ? JSON.stringify(payload.kits) : String(payload.kits)) : null;
         const urlSlug = payload?.url_slug || payload?.urlSlug || payload?.slug || pdtCode.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
 
@@ -1744,8 +1871,8 @@ class ContentController {
         const sortOrder = orderRows[0]?.next_order || 1;
 
         const [result] = await pool.execute(
-          `INSERT INTO tb_pdt_products (org_code, parent_id, pdt_code, product, primary_img, brand, default_colour, colours, url_slug, sort_order, status, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-          [orgCode, parentId, pdtCode, title, primaryImg, brand, defaultColour, coloursStr, urlSlug, sortOrder, status]
+          `INSERT INTO tb_pdt_products (org_code, parent_id, pdt_code, product, primary_img, brand, default_colour, default_colour_id, colours, colour_ids, url_slug, sort_order, status, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          [orgCode, parentId, pdtCode, title, primaryImg, brand, defaultColour, defaultColourId, coloursStr, colourIdsStr, urlSlug, sortOrder, status]
         );
         insertId = result.insertId;
 
@@ -2138,17 +2265,27 @@ class ContentController {
         });
 
       } else if (cleanType === 'catalogs' || cleanType === 'catalog') {
+        await contentService.ensureCatalogColumns();
         let oldVal = null;
         try {
           const [oldRows] = await pool.execute(`SELECT * FROM tb_web_catalogs WHERE id = ?`, [id]);
           if (oldRows.length > 0) oldVal = oldRows[0];
         } catch (e) { }
-        const pageGroupsStr = payload?.page_groups ? (typeof payload.page_groups === 'object' ? JSON.stringify(payload.page_groups) : String(payload.page_groups)) : (oldVal?.page_groups || null);
+        const rawGroups = Array.isArray(payload?.page_groups)
+          ? payload.page_groups.filter((g) => g && (g.pageName || g.page_name || g.image1 || g.image_1 || g.image2 || g.image_2))
+          : payload?.page_groups;
+        const pageGroupsStr = Array.isArray(rawGroups)
+          ? (rawGroups.length > 0 ? JSON.stringify(rawGroups) : null)
+          : (rawGroups ? String(rawGroups) : (oldVal?.page_groups || null));
         await pool.execute(
-          `UPDATE tb_web_catalogs SET name = ?, category = ?, file_url = ?, file_url_priced = ?, thumbnail_img = ?, publish_year = ?, product_page_thumbnail = ?, page_name = ?, image_1 = ?, image_2 = ?, page_groups = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          `UPDATE tb_web_catalogs SET name = ?, category = ?, edition = ?, page_count = ?, updated_badge = ?, summary = ?, file_url = ?, file_url_priced = ?, thumbnail_img = ?, publish_year = ?, product_page_thumbnail = ?, page_name = ?, image_1 = ?, image_2 = ?, page_groups = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [
             title,
             payload.category || null,
+            payload.edition || null,
+            payload.page_count || null,
+            payload.updated_badge || null,
+            payload.summary !== undefined ? (payload.summary || null) : (summary ?? null),
             payload.file_url || '#',
             payload.file_url_priced || payload.file_url_price || payload.file_url_with_price || null,
             payload.thumbnail_img || null,
@@ -2240,6 +2377,7 @@ class ContentController {
         });
 
       } else if (type === 'product') {
+        await ensureColorSchemaColumns();
         let oldVal = null;
         try {
           const [oldPdtRows] = await pool.execute(
@@ -2259,14 +2397,22 @@ class ContentController {
         const pdtCode = String(payload?.productCode || id);
         const primaryImg = payload?.product_image || null;
         const brand = payload?.brand || payload?.product_brand || null;
-        const defaultColour = payload?.default_colour || payload?.primary_colour || null;
-        const coloursStr = payload?.colours ? (typeof payload.colours === 'object' ? JSON.stringify(payload.colours) : String(payload.colours)) : null;
+        const resolvedColorData = await resolveCommonsColorIdsAndNames(orgCode, {
+          colourIdsInput: payload?.colour_ids,
+          coloursInput: payload?.colours,
+          defaultColourInput: payload?.default_colour || payload?.primary_colour || null,
+          defaultColourIdInput: payload?.default_colour_id || null,
+        });
+        const defaultColour = resolvedColorData.defaultColour;
+        const defaultColourId = resolvedColorData.defaultColourId;
+        const coloursStr = resolvedColorData.colours.length > 0 ? JSON.stringify(resolvedColorData.colours) : null;
+        const colourIdsStr = resolvedColorData.colourIds.length > 0 ? JSON.stringify(resolvedColorData.colourIds) : null;
         const kitsStr = payload?.kits ? (typeof payload.kits === 'object' ? JSON.stringify(payload.kits) : String(payload.kits)) : null;
         const urlSlug = payload?.url_slug !== undefined ? payload.url_slug : (oldVal?.url_slug || null);
 
         await pool.execute(
-          `UPDATE tb_pdt_products SET parent_id = ?, pdt_code = ?, product = ?, primary_img = ?, brand = ?, default_colour = ?, colours = ?, url_slug = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [parentId, pdtCode, title, primaryImg, brand, defaultColour, coloursStr, urlSlug, status, id]
+          `UPDATE tb_pdt_products SET parent_id = ?, pdt_code = ?, product = ?, primary_img = ?, brand = ?, default_colour = ?, default_colour_id = ?, colours = ?, colour_ids = ?, url_slug = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [parentId, pdtCode, title, primaryImg, brand, defaultColour, defaultColourId, coloursStr, colourIdsStr, urlSlug, status, id]
         );
 
         const pdtDesc = payload?.productDescription || summary || title;
@@ -3909,10 +4055,11 @@ class ContentController {
 
   async getCommonsColors(req, res) {
     try {
+      await ensureColorSchemaColumns();
       const user = extractUserFromReq(req);
       const orgCode = req.query.org_code || user?.org_code || 'taiton';
       const [rows] = await pool.execute(
-        'SELECT id, org_code, name, image_url, hex_code, created_at, updated_at FROM tb_pdt_commons_colors WHERE LOWER(org_code) = LOWER(?) ORDER BY name ASC',
+        'SELECT id, org_code, name, image_url, hex_code, status, created_at, updated_at FROM tb_pdt_commons_colors WHERE LOWER(org_code) = LOWER(?) ORDER BY name ASC',
         [orgCode]
       );
       return res.status(200).json({ success: true, data: rows });
@@ -3924,6 +4071,7 @@ class ContentController {
 
   async createCommonsColor(req, res) {
     try {
+      await ensureColorSchemaColumns();
       const user = extractUserFromReq(req);
       const orgCode = req.body.org_code || user?.org_code || 'taiton';
       const { name, image_url, hex_code } = req.body;
@@ -3931,13 +4079,13 @@ class ContentController {
         return res.status(400).json({ success: false, message: 'Color name is required' });
       }
       const [result] = await pool.execute(
-        'INSERT INTO tb_pdt_commons_colors (org_code, name, image_url, hex_code) VALUES (?, ?, ?, ?)',
+        "INSERT INTO tb_pdt_commons_colors (org_code, name, image_url, hex_code, status) VALUES (?, ?, ?, ?, 'ready_to_live')",
         [orgCode, name.trim(), image_url || null, hex_code || null]
       );
       return res.status(201).json({
         success: true,
         id: result.insertId,
-        data: { id: result.insertId, org_code: orgCode, name: name.trim(), image_url: image_url || null, hex_code: hex_code || null },
+        data: { id: result.insertId, org_code: orgCode, name: name.trim(), image_url: image_url || null, hex_code: hex_code || null, status: 'ready_to_live' },
         message: 'Color created successfully in Commons'
       });
     } catch (error) {
@@ -3948,16 +4096,85 @@ class ContentController {
 
   async updateCommonsColor(req, res) {
     try {
+      await ensureColorSchemaColumns();
       const { id } = req.params;
+      const numId = Number(id);
       const { name, image_url, hex_code } = req.body;
       if (!name || !name.trim()) {
         return res.status(400).json({ success: false, message: 'Color name is required' });
       }
+      const nextName = name.trim();
+      const [existingRows] = await pool.execute('SELECT id, org_code, name FROM tb_pdt_commons_colors WHERE id = ? LIMIT 1', [numId]);
+      const oldName = existingRows[0]?.name ? String(existingRows[0].name).trim() : '';
+
       await pool.execute(
-        'UPDATE tb_pdt_commons_colors SET name = ?, image_url = ?, hex_code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-        [name.trim(), image_url || null, hex_code || null, id]
+        "UPDATE tb_pdt_commons_colors SET name = ?, image_url = ?, hex_code = ?, status = 'ready_to_live', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [nextName, image_url || null, hex_code || null, numId]
       );
-      return res.status(200).json({ success: true, message: 'Commons color updated successfully' });
+
+      // Keep cPanel products and variants in sync whenever a Commons colour name or code changes
+      try {
+        const [pdtRows] = await pool.execute(
+          `SELECT id, default_colour, default_colour_id, colours, colour_ids FROM tb_pdt_products WHERE status != 'deleted'`
+        );
+        for (const pr of pdtRows) {
+          const idsArr = safeJsonParse(pr.colour_ids, []);
+          const cleanIds = Array.isArray(idsArr) ? idsArr.map(Number).filter((n) => !isNaN(n) && n > 0) : [];
+          const namesArr = safeJsonParse(pr.colours, []);
+          const cleanNames = Array.isArray(namesArr) ? [...namesArr] : [];
+          let changed = false;
+
+          const idIdx = cleanIds.indexOf(numId);
+          if (idIdx >= 0 && cleanNames[idIdx] !== nextName) {
+            cleanNames[idIdx] = nextName;
+            changed = true;
+          } else if (oldName) {
+            const nameIdx = cleanNames.findIndex((c) => String(c || '').trim().toLowerCase() === oldName.toLowerCase());
+            if (nameIdx >= 0) {
+              cleanNames[nameIdx] = nextName;
+              if (!cleanIds.includes(numId)) cleanIds.push(numId);
+              changed = true;
+            }
+          }
+
+          let nextDefault = pr.default_colour;
+          let nextDefaultId = pr.default_colour_id ? Number(pr.default_colour_id) : null;
+          if (nextDefaultId === numId && nextDefault !== nextName) {
+            nextDefault = nextName;
+            changed = true;
+          } else if (oldName && nextDefault && String(nextDefault).trim().toLowerCase() === oldName.toLowerCase()) {
+            nextDefault = nextName;
+            nextDefaultId = numId;
+            changed = true;
+          }
+
+          if (changed) {
+            const nextNamesStr = JSON.stringify(cleanNames);
+            const nextIdsStr = JSON.stringify(cleanIds);
+            await pool.execute(
+              `UPDATE tb_pdt_products SET default_colour = ?, default_colour_id = ?, colours = ?, colour_ids = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+              [nextDefault, nextDefaultId, nextNamesStr, nextIdsStr, pr.id]
+            );
+            await pool.execute(
+              `UPDATE tb_pdt_product_info SET default_colour = ?, colours = ? WHERE pdt_id = ?`,
+              [nextDefault, nextNamesStr, pr.id]
+            );
+          }
+        }
+        if (oldName && oldName.toLowerCase() !== nextName.toLowerCase()) {
+          await pool.execute(
+            `UPDATE tb_pdt_variants SET colour = ?, updated_at = CURRENT_TIMESTAMP WHERE LOWER(TRIM(colour)) = LOWER(?)`,
+            [nextName, oldName]
+          );
+        }
+      } catch (syncErr) {
+        console.warn('[ContentController.updateCommonsColor] Linked products sync warning:', syncErr.message);
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Commons color updated and staged for Go Live',
+      });
     } catch (error) {
       console.error('[ContentController.updateCommonsColor] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to update commons color', error: error.message });

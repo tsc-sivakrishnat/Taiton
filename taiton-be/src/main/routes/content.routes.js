@@ -22,7 +22,36 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({ storage });
+const upload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024 },
+});
+
+const handleMulterSingle = (fieldName) => (req, res, next) => {
+  upload.single(fieldName)(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.code === 'LIMIT_FILE_SIZE'
+          ? 'File exceeds maximum allowed upload size (100 MB).'
+          : (err.message || 'File upload failed'),
+      });
+    }
+    return next();
+  });
+};
+
+const handleMulterAny = (req, res, next) => {
+  upload.any()(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.message || 'Bulk upload failed',
+      });
+    }
+    return next();
+  });
+};
 
 router.get('/blogs', (req, res) => contentController.getBlogs(req, res));
 router.post('/blogs', (req, res) => contentController.createBlog(req, res));
@@ -31,9 +60,9 @@ router.post('/careers', (req, res) => contentController.createCareer(req, res));
 router.get('/catalogs', (req, res) => contentController.getCatalogs(req, res));
 router.post('/catalogs', (req, res) => contentController.createCatalog(req, res));
 
-// Image Upload Endpoint
-router.post('/content/upload-image', upload.single('file'), (req, res) => contentController.uploadImage(req, res));
-router.post('/upload-image', upload.single('file'), (req, res) => contentController.uploadImage(req, res));
+// Image & Document Upload Endpoint
+router.post('/content/upload-image', handleMulterSingle('file'), (req, res) => contentController.uploadImage(req, res));
+router.post('/upload-image', handleMulterSingle('file'), (req, res) => contentController.uploadImage(req, res));
 
 // Commons Endpoints (Colors & Kits)
 router.get('/commons/colors', (req, res) => contentController.getCommonsColors(req, res));
@@ -53,7 +82,7 @@ router.delete('/commons/brands/:id', (req, res) => contentController.deleteCommo
 
 // Product Bulk Export & Template
 router.get('/content/products/export-template', (req, res) => contentController.exportProductsTemplate(req, res));
-router.post('/content/products/bulk-upload', upload.any(), (req, res) => contentController.bulkUploadProducts(req, res));
+router.post('/content/products/bulk-upload', handleMulterAny, (req, res) => contentController.bulkUploadProducts(req, res));
 
 // Pending Approvals & Actions
 router.get('/content/pending', (req, res) => contentController.getPendingApprovals(req, res));
