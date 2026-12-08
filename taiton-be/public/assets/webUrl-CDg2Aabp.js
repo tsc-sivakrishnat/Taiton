@@ -1,0 +1,1 @@
+function e(){return typeof window<`u`&&window.location.origin,`https://yellow-walrus-609845.hostingersite.com`.replace(/\/+$/,``)}function t(){let t=e();try{return new URL(t).hostname}catch{return typeof window<`u`&&window.location.hostname||``}}export{t as n,e as t};

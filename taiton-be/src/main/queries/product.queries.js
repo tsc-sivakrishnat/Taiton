@@ -4,7 +4,12 @@
 
 const PRODUCT_QUERIES = {
   GET_ALL_PRODUCTS: `
-    SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.status, p.created_at, p.updated_at,
+    SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product,
+           COALESCE(
+             NULLIF(TRIM(p.primary_img), ''),
+             (SELECT NULLIF(TRIM(v.primary_img), '') FROM tb_pdt_variants v WHERE v.pdt_id = p.id AND v.primary_img IS NOT NULL AND TRIM(v.primary_img) != '' AND LOWER(TRIM(v.status)) != 'deleted' ORDER BY v.sort_order ASC, v.id ASC LIMIT 1)
+           ) AS primary_img,
+           p.status, p.created_at, p.updated_at,
            c.category, info.price, info.desc
     FROM tb_pdt_products p
     LEFT JOIN tb_pdt_categories c ON p.parent_id = c.id
