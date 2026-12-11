@@ -3118,7 +3118,23 @@ class ContentController {
           const coloursStr = coloursArr ? JSON.stringify(coloursArr) : null;
           const parentRef = data['Parent Category ID'] || data['Parent ID'] || data['Sub Sub Category ID'] || data['Sub Category ID'] || data['Category ID'];
           const accessoriesStr = data['Accessories (comma separated Product IDs or Codes)'] || data['Accessories'] || null;
-          const relatedPdtsStr = data['Related Products'] || null;
+          const rawRelatedPdts = data['Related Products'];
+          let relatedPdtsStr = null;
+          if (rawRelatedPdts !== null && rawRelatedPdts !== undefined && String(rawRelatedPdts).trim() !== '') {
+            const relTrimmed = String(rawRelatedPdts).trim();
+            if (relTrimmed.startsWith('[') || relTrimmed.startsWith('{')) {
+              try {
+                JSON.parse(relTrimmed);
+                relatedPdtsStr = relTrimmed;
+              } catch {
+                const relArr = relTrimmed.split(',').map((s) => s.trim()).filter(Boolean);
+                relatedPdtsStr = relArr.length > 0 ? JSON.stringify(relArr) : null;
+              }
+            } else {
+              const relArr = relTrimmed.split(',').map((s) => s.trim()).filter(Boolean);
+              relatedPdtsStr = relArr.length > 0 ? JSON.stringify(relArr) : null;
+            }
+          }
 
           let resolvedParentId = 0;
           if (parentRef) {
