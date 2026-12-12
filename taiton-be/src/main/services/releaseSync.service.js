@@ -138,7 +138,7 @@ class ReleaseSyncService {
   async getReadyToLiveItems(orgCode) {
     const cleanOrg = String(orgCode || '').trim();
     const isAll = !cleanOrg || cleanOrg.toLowerCase() === 'all';
-    const isTaitonFamily = ['tait', 'taiton', 'org_taiton'].includes(cleanOrg.toLowerCase());
+    const isTaitonFamily = ['tait', 'taiton', 'org_taiton', 'techtrole'].includes(cleanOrg.toLowerCase());
     const orgWhere = isAll ? '' : isTaitonFamily ? "AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(org_code) = LOWER(?)';
     const orgWhereC = isAll ? '' : isTaitonFamily ? "AND LOWER(c.org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(c.org_code) = LOWER(?)';
     const orgWhereP = isAll ? '' : isTaitonFamily ? "AND LOWER(p.org_code) IN ('tait', 'taiton', 'org_taiton')" : 'AND LOWER(p.org_code) = LOWER(?)';

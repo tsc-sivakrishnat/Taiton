@@ -18,9 +18,17 @@ class BrandingController {
     }
   }
 
+  resolveTargetOrgCode(rawOrgCode) {
+    const clean = String(rawOrgCode || '').trim();
+    if (!clean || clean.toLowerCase() === 'techtrole' || clean.toLowerCase() === 'taiton' || clean.toLowerCase() === 'org_taiton') {
+      return 'tait';
+    }
+    return clean;
+  }
+
   // Helper to load branding for org
   async loadBrandingForOrg(orgCode) {
-    const cleanOrg = orgCode ? String(orgCode).trim() : 'taiton';
+    const cleanOrg = this.resolveTargetOrgCode(orgCode);
     let livePriceVisibility = null;
     try {
       await this.ensureWebSettingsTable();
@@ -95,7 +103,7 @@ class BrandingController {
   // GET /cpanel-api/public/branding
   async getPublicBranding(req, res) {
     try {
-      const orgCode = req.query.org_code || 'taiton';
+      const orgCode = this.resolveTargetOrgCode(req.query.org_code || 'tait');
       const branding = await this.loadBrandingForOrg(orgCode);
       return res.status(200).json({ success: true, branding });
     } catch (err) {
@@ -107,7 +115,7 @@ class BrandingController {
   // GET /cpanel-api/org/branding
   async getOrgBranding(req, res) {
     try {
-      const orgCode = req.query.org_code || req.user?.org_code || 'taiton';
+      const orgCode = this.resolveTargetOrgCode(req.query.org_code || req.user?.org_code || 'tait');
       const branding = await this.loadBrandingForOrg(orgCode);
       return res.status(200).json({ success: true, branding });
     } catch (err) {
@@ -167,7 +175,8 @@ class BrandingController {
   // PATCH /cpanel-api/org/branding
   async updateOrgBranding(req, res) {
     try {
-      const orgCode = req.user?.org_code || req.query.org_code || 'taiton';
+      const rawOrg = req.body?.org_code || req.query.org_code || req.user?.org_code || 'tait';
+      const orgCode = this.resolveTargetOrgCode(rawOrg);
       const { appName, logoUrl, logoUrlCollapsed, logoProfile, primaryColor, theme, priceVisibility } = req.body || {};
 
       const currentBranding = await this.loadBrandingForOrg(orgCode);
@@ -175,10 +184,26 @@ class BrandingController {
         ? priceVisibility
         : currentBranding.priceVisibility;
       const isPriceUpdate = priceVisibility !== undefined && VALID_PRICE_MODES.includes(priceVisibility);
-      const nextPendingLive = isPriceUpdate
-        ? nextPriceVisibility !== (currentBranding.livePriceVisibility || 'logged_in') ||
-          Boolean(currentBranding.priceVisibilityPendingLive)
-        : Boolean(currentBranding.priceVisibilityPendingLive);
+
+      // Publish price_visibility directly to prodPool tb_web_settings so all 3 visibility modes apply immediately
+      let syncedLivePrice = currentBranding.livePriceVisibility || 'logged_in';
+      let pricePending = Boolean(currentBranding.priceVisibilityPendingLive);
+      if (isPriceUpdate) {
+        try {
+          await this.ensureWebSettingsTable();
+          await prodPool.query(
+            `INSERT INTO tb_web_settings (setting_key, setting_value)
+             VALUES ('price_visibility', ?)
+             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = CURRENT_TIMESTAMP`,
+            [nextPriceVisibility]
+          );
+          syncedLivePrice = nextPriceVisibility;
+          pricePending = false;
+        } catch (syncErr) {
+          console.warn('[BrandingController.updateOrgBranding] Could not sync tb_web_settings directly:', syncErr.message);
+          pricePending = nextPriceVisibility !== syncedLivePrice;
+        }
+      }
 
       const updatedBranding = {
         ...currentBranding,
@@ -190,7 +215,8 @@ class BrandingController {
         ...(theme !== undefined && { theme }),
         ...(isPriceUpdate && {
           priceVisibility: nextPriceVisibility,
-          priceVisibilityPendingLive: nextPriceVisibility !== (currentBranding.livePriceVisibility || 'logged_in') ? true : false,
+          livePriceVisibility: syncedLivePrice,
+          priceVisibilityPendingLive: pricePending,
         }),
       };
 
@@ -211,14 +237,13 @@ class BrandingController {
         [JSON.stringify(prefs), orgCode]
       );
 
-      // Keep updatedBranding.priceVisibilityPendingLive synced with return value
-      updatedBranding.priceVisibilityPendingLive = isPriceUpdate
-        ? nextPriceVisibility !== (currentBranding.livePriceVisibility || 'logged_in')
-        : nextPendingLive;
+      updatedBranding.priceVisibilityPendingLive = isPriceUpdate ? pricePending : Boolean(currentBranding.priceVisibilityPendingLive);
 
       return res.status(200).json({
         success: true,
-        message: 'Branding updated successfully',
+        message: isPriceUpdate && !pricePending
+          ? 'Price visibility updated and published to storefront'
+          : 'Branding updated successfully',
         branding: updatedBranding,
       });
     } catch (err) {

@@ -1318,8 +1318,12 @@ class ContentController {
         let s = {};
         try {
           const [seoRows] = await pool.execute(
-            `SELECT * FROM tb_web_seo WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'category%' OR route_ext LIKE 'cat%'))) AND LOWER(org_code) = LOWER(?) ORDER BY id DESC LIMIT 1`,
-            [`cat-${r.id}`, String(r.id), r.category, r.org_code]
+            `SELECT * FROM tb_web_seo
+             WHERE (route_ext = ? OR route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'category%' OR route_ext LIKE 'cat%' OR route_ext LIKE 'subcat%')))
+               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))
+             ORDER BY (route_ext = ?) DESC, (route_ext = ?) DESC, (LOWER(org_code) = LOWER(?)) DESC, id DESC
+             LIMIT 1`,
+            [`cat-${r.id}`, `subcat-${r.id}`, `s2c-${r.id}`, r.category, r.org_code, `cat-${r.id}`, `subcat-${r.id}`, r.org_code]
           );
           s = seoRows[0] || {};
         } catch (e) { }
@@ -1344,10 +1348,13 @@ class ContentController {
             catalog_id: r.catalog_id || null,
             url_slug: r.url_slug || String(r.category || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, ''),
             image_alt_text: s.img_alt || null,
-            seo_meta_title: s.title || null,
-            seo_meta_description: s.description || null,
+            seo_meta_title: s.title || r.category || null,
+            seo_meta_description: s.description || r.description || null,
             focus_keyword: s.focus_keywords || null,
             secondary_keywords: s.keywords || null,
+            canonical_url: s.canonical_url || null,
+            og_title: s.og_title || null,
+            og_description: s.og_description || null,
             robot: s.robot || 'index, follow',
             related_products: s.related_products || null,
             view: r.view || 'view'
@@ -1371,8 +1378,12 @@ class ContentController {
         let s = {};
         try {
           const [seoRows] = await pool.execute(
-            `SELECT * FROM tb_web_seo WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'subcategory%' OR route_ext LIKE 'subcat%'))) ORDER BY id DESC LIMIT 1`,
-            [`subcat-${r.id}`, String(r.id), r.sub_category]
+            `SELECT * FROM tb_web_seo
+             WHERE (route_ext = ? OR route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'subcategory%' OR route_ext LIKE 'subcat%' OR route_ext LIKE 'cat%')))
+               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))
+             ORDER BY (route_ext = ?) DESC, (route_ext = ?) DESC, (LOWER(org_code) = LOWER(?)) DESC, id DESC
+             LIMIT 1`,
+            [`subcat-${r.id}`, `cat-${r.id}`, `s2c-${r.id}`, r.sub_category, r.org_code, `subcat-${r.id}`, `cat-${r.id}`, r.org_code]
           );
           s = seoRows[0] || {};
         } catch (e) { }
@@ -1393,10 +1404,13 @@ class ContentController {
             img: r.img,
             url_slug: r.url_slug || '',
             image_alt_text: s.img_alt || null,
-            seo_meta_title: s.title || null,
-            seo_meta_description: s.description || null,
+            seo_meta_title: s.title || r.sub_category || null,
+            seo_meta_description: s.description || r.description || null,
             focus_keyword: s.focus_keywords || null,
             secondary_keywords: s.keywords || null,
+            canonical_url: s.canonical_url || null,
+            og_title: s.og_title || null,
+            og_description: s.og_description || null,
             robot: s.robot || 'index, follow',
             related_products: s.related_products || null,
             view: r.view || 'view'
@@ -1465,8 +1479,12 @@ class ContentController {
         let s = {};
         try {
           const [seoRows] = await pool.execute(
-            `SELECT * FROM tb_web_seo WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'product%' OR route_ext LIKE 'prd%'))) AND LOWER(org_code) = LOWER(?) ORDER BY id DESC LIMIT 1`,
-            [`prd-${r.id}`, String(r.id), r.product, r.org_code]
+            `SELECT * FROM tb_web_seo
+             WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'product%' OR route_ext LIKE 'prd%')))
+               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))
+             ORDER BY (route_ext = ?) DESC, (LOWER(org_code) = LOWER(?)) DESC, id DESC
+             LIMIT 1`,
+            [`prd-${r.id}`, String(r.id), r.product, r.org_code, `prd-${r.id}`, r.org_code]
           );
           s = seoRows[0] || {};
         } catch (e) { }
@@ -1817,21 +1835,22 @@ class ContentController {
 
         try {
           const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || summary || title;
+          const seoDesc = payload?.seo_meta_description || descText || summary || title;
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
-          const relPdts = relatedPdtsStr || null;
+          const rawRelCat = payload?.related_products || payload?.related_pdts || null;
+          const relPdts = rawRelCat ? (typeof rawRelCat === 'object' ? JSON.stringify(rawRelCat) : String(rawRelCat)) : null;
           const robotTag = payload?.robot || 'index, follow';
 
           const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
           const routeId = rRows[0]?.id || 1;
 
           await pool.execute(
-            `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-             ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
-            [orgCode, routeId, `cat-${insertId}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag]
+            `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+             ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
+            [orgCode, routeId, `cat-${insertId}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, payload?.canonical_url || null, payload?.og_title || seoTitle, payload?.og_description || seoDesc]
           );
         } catch (seoErr) {
           console.error('[ContentController.createContent] Warning - tb_web_seo insert failed:', seoErr.message);
@@ -1908,9 +1927,9 @@ class ContentController {
           const routeId = rRows[0]?.id || 1;
 
           await pool.execute(
-            `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
-            [orgCode, routeId, String(insertId), seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag]
+            `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
+            [orgCode, routeId, `prd-${insertId}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, payload?.canonical_url || null, payload?.og_title || seoTitle, payload?.og_description || seoDesc]
           );
         } catch (seoErr) {
           console.error('[ContentController.createContent] Warning - tb_web_seo insert failed for product:', seoErr.message);
@@ -2101,16 +2120,15 @@ class ContentController {
       const currentUser = await getUserFullName(req);
 
       const targetTable =
-        cleanType === 'category' ? 'tb_pdt_categories' :
-          cleanType === 'subcategory' ? 'tb_pdt_sub_categories' :
-            cleanType === 'product' ? 'tb_pdt_products' :
-              cleanType === 'variant' ? 'tb_pdt_variants' :
-                (cleanType === 'blogs' || cleanType === 'blog') ? 'tb_web_blogs' :
-                  (cleanType === 'careers' || cleanType === 'career') ? 'tb_web_careers' :
-                    (cleanType === 'catalogs' || cleanType === 'catalog') ? 'tb_web_catalogs' :
-                      (cleanType === 'seo') ? 'tb_web_seo' :
-                        (cleanType === 'ui_element' || cleanType === 'ui' || cleanType === 'uielements' || cleanType === 'ui-elements') ? 'tb_web_feed' :
-                          `tb_cpanel_${cleanType}`;
+        (cleanType === 'category' || cleanType === 'subcategory') ? 'tb_pdt_categories' :
+          cleanType === 'product' ? 'tb_pdt_products' :
+            cleanType === 'variant' ? 'tb_pdt_variants' :
+              (cleanType === 'blogs' || cleanType === 'blog') ? 'tb_web_blogs' :
+                (cleanType === 'careers' || cleanType === 'career') ? 'tb_web_careers' :
+                  (cleanType === 'catalogs' || cleanType === 'catalog') ? 'tb_web_catalogs' :
+                    (cleanType === 'seo' || cleanType === 'seo_page' || cleanType === 'seo_pages' || cleanType === 'seopage') ? 'tb_web_seo' :
+                      (cleanType === 'ui_element' || cleanType === 'ui' || cleanType === 'uielements' || cleanType === 'ui-elements') ? 'tb_web_feed' :
+                        `tb_cpanel_${cleanType}`;
 
       const isLocked = await checkPendingApprovalLock(targetTable, id);
       if (isLocked) {
@@ -2338,26 +2356,33 @@ class ContentController {
 
         try {
           const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || summary || title;
+          const seoDesc = payload?.seo_meta_description || descText || summary || title;
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
-          const relPdts = relatedPdtsStr || null;
+          const rawRelCat = payload?.related_products || payload?.related_pdts || null;
+          const relPdts = rawRelCat ? (typeof rawRelCat === 'object' ? JSON.stringify(rawRelCat) : String(rawRelCat)) : null;
           const robotTag = payload?.robot || 'index, follow';
+          const canonicalUrl = payload?.canonical_url || null;
+          const ogTitle = payload?.og_title || seoTitle;
+          const ogDesc = payload?.og_description || seoDesc;
 
           const [uRes] = await pool.execute(
-            `UPDATE tb_web_seo SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ? WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'category%' OR route_ext LIKE 'cat%'))) AND LOWER(org_code) = LOWER(?)`,
-            [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, `cat-${id}`, String(id), title, orgCode]
+            `UPDATE tb_web_seo
+             SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = COALESCE(?, canonical_url), og_title = COALESCE(?, og_title), og_description = COALESCE(?, og_description), updated_at = CURRENT_TIMESTAMP
+             WHERE route_ext IN (?, ?, ?)
+               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))`,
+            [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `cat-${id}`, `subcat-${id}`, `s2c-${id}`, orgCode]
           );
 
           if (uRes.affectedRows === 0) {
             const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
             const routeId = rRows[0]?.id || 1;
             await pool.execute(
-              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
-              [orgCode, routeId, `cat-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag]
+              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
+              [oldVal?.org_code || orgCode, routeId, `cat-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc]
             );
           }
         } catch (seoErr) {
@@ -2436,26 +2461,32 @@ class ContentController {
 
         try {
           const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || summary || title;
+          const seoDesc = payload?.seo_meta_description || pdtDesc || summary || title;
           const focusKw = payload?.focus_keyword || null;
           const secKw = payload?.secondary_keywords || null;
           const imgAlt = payload?.image_alt_text || null;
           const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
+          const canonicalUrl = payload?.canonical_url || null;
+          const ogTitle = payload?.og_title || seoTitle;
+          const ogDesc = payload?.og_description || seoDesc;
 
           const [uRes] = await pool.execute(
-            `UPDATE tb_web_seo SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ? WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'product%' OR route_ext LIKE 'prd%'))) AND LOWER(org_code) = LOWER(?)`,
-            [seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, `prd-${id}`, String(id), title, orgCode]
+            `UPDATE tb_web_seo
+             SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = COALESCE(?, canonical_url), og_title = COALESCE(?, og_title), og_description = COALESCE(?, og_description), updated_at = CURRENT_TIMESTAMP
+             WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'product%' OR route_ext LIKE 'prd%')))
+               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))`,
+            [seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `prd-${id}`, String(id), title, orgCode]
           );
 
           if (uRes.affectedRows === 0) {
             const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
             const routeId = rRows[0]?.id || 1;
             await pool.execute(
-              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
-              [orgCode, routeId, `prd-${id}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag]
+              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
+              [oldVal?.org_code || orgCode, routeId, `prd-${id}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc]
             );
           }
         } catch (seoErr) {

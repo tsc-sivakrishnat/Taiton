@@ -335,6 +335,21 @@ class SpacesController {
       const { id } = req.params;
       const user = extractUserFromReq(req);
       const orgCode = req.body.org_code || user?.org_code || req.user?.org_code || 'taiton';
+      const existing = await spacesService.getSpaceById(id, orgCode);
+      const nextTitle = (req.body.title || req.body.name || existing?.title || `Explore Space #${id}`).trim();
+      const requestedStatus = String(req.body.status || '').toLowerCase();
+      const isDeactivating = ['inactive', 'deleted', 'archived'].includes(requestedStatus);
+
+      const finalStatus = isDeactivating
+        ? requestedStatus
+        : await evaluateApprovalRuleAndStatus({
+            orgCode,
+            type: 'explore_spaces',
+            title: nextTitle,
+            insertId: Number(id),
+            tableName: 'tb_web_spaces',
+            req,
+          });
 
       const userName = await getUserFullName(req);
       const userInfo = {
@@ -343,7 +358,7 @@ class SpacesController {
         role: user?.role || user?.roleCode || 'organization_admin',
       };
 
-      const updatedSpace = await spacesService.updateSpace(id, orgCode, req.body, userInfo);
+      const updatedSpace = await spacesService.updateSpace(id, orgCode, { ...req.body, status: finalStatus }, userInfo);
 
       return res.status(200).json({
         success: true,

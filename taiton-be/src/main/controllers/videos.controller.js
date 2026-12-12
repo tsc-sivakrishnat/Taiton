@@ -334,6 +334,21 @@ class VideosController {
       const user = extractUserFromReq(req);
       const orgCode = req.body.org_code || user?.org_code || req.user?.org_code || 'taiton';
       const payloadData = req.body.payload && typeof req.body.payload === 'object' ? { ...req.body.payload, ...req.body } : req.body;
+      const existing = await videosService.getVideoById(id, orgCode);
+      const nextTitle = (payloadData.title || payloadData.name || existing?.title || `Video #${id}`).trim();
+      const requestedStatus = String(payloadData.status || '').toLowerCase();
+      const isDeactivating = ['inactive', 'deleted', 'archived'].includes(requestedStatus);
+
+      const finalStatus = isDeactivating
+        ? requestedStatus
+        : await evaluateApprovalRuleAndStatus({
+            orgCode,
+            type: 'video',
+            title: nextTitle,
+            insertId: Number(id),
+            tableName: 'tb_web_videos',
+            req,
+          });
 
       const userName = await getUserFullName(req);
       const userInfo = {
@@ -342,7 +357,7 @@ class VideosController {
         role: user?.role || user?.roleCode || 'organization_admin',
       };
 
-      const updated = await videosService.updateVideo(id, orgCode, payloadData, userInfo);
+      const updated = await videosService.updateVideo(id, orgCode, { ...payloadData, status: finalStatus }, userInfo);
       const mapped = mapVideoItem(updated);
 
       return res.status(200).json({
