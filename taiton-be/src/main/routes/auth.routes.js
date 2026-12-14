@@ -11,6 +11,7 @@ router.post('/auth/logout', (req, res) => authController.logout(req, res));
 router.post('/onboard', (req, res) => authController.onboard(req, res));
 router.get('/auth/me', verifyToken, (req, res) => authController.getProfile(req, res));
 router.post('/auth/forgot-password', (req, res) => authController.forgotPassword(req, res));
+router.post('/auth/verify-reset-otp', (req, res) => authController.verifyResetOtp(req, res));
 router.post('/auth/reset-password', (req, res) => authController.resetPassword(req, res));
 router.post('/auth/change-password', verifyToken, (req, res) => authController.changePassword(req, res));
 

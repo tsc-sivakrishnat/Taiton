@@ -187,11 +187,26 @@ class AuthController {
     }
   }
 
+  // POST /cpanel-api/auth/verify-reset-otp
+  async verifyResetOtp(req, res) {
+    try {
+      const { email, otp } = req.body;
+      const result = await authService.verifyResetOtp(email, otp);
+      return res.status(200).json(result);
+    } catch (error) {
+      console.error('[AuthController.verifyResetOtp] Error:', error);
+      return res.status(400).json({
+        success: false,
+        message: error.message || 'Invalid or expired OTP',
+      });
+    }
+  }
+
   // POST /cpanel-api/auth/reset-password
   async resetPassword(req, res) {
     try {
-      const { token, password } = req.body;
-      const result = await authService.resetPassword(token, password);
+      const { token, email, otp, password } = req.body;
+      const result = await authService.resetPassword({ token, email, otp, password });
       return res.status(200).json(result);
     } catch (error) {
       console.error('[AuthController.resetPassword] Error:', error);

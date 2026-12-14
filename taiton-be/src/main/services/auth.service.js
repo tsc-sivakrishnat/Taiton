@@ -195,65 +195,96 @@ class AuthService {
       throw new Error('Email address is required.');
     }
 
-    const [users] = await pool.execute(`SELECT id, full_name, email FROM tb_board_users WHERE LOWER(email) = LOWER(?) AND status != 'deleted'`, [cleanEmail]);
+    const [users] = await pool.execute(
+      `SELECT id, full_name, email FROM tb_board_users WHERE LOWER(email) = LOWER(?) AND status != 'deleted'`,
+      [cleanEmail]
+    );
     if (users.length === 0) {
-      // Return friendly message even if user not found for security
-      return { success: true, message: 'If an account exists for this email, a password reset link has been sent.' };
+      return { success: true, message: 'If an account exists for this email, a verification OTP has been sent.' };
     }
 
     const crypto = require('crypto');
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 3600000); // 1 hour validity
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const expiresMinutes = 10;
+    const expiresAt = new Date(Date.now() + expiresMinutes * 60 * 1000);
 
-    // Clean old tokens for this email
+    // Clean old OTPs/tokens for this email
     await pool.execute(`DELETE FROM tb_password_resets WHERE LOWER(email) = LOWER(?)`, [cleanEmail]);
 
-    // Insert new reset token
+    // Store 6-digit OTP in tb_password_resets
     await pool.execute(
       `INSERT INTO tb_password_resets (email, token, expires_at) VALUES (?, ?, ?)`,
-      [cleanEmail, token, expiresAt]
+      [cleanEmail, otp, expiresAt]
     );
 
-    const publicAppUrl = process.env.APP_PUBLIC_URL || '';
-    const resetUrl = `${publicAppUrl.replace(/\/$/, '')}/reset-password?token=${token}`;
+    const { sendPasswordResetOtpEmail } = require('../utils/mailHelper');
+    await sendPasswordResetOtpEmail(cleanEmail, otp, expiresMinutes);
 
-    const { sendPasswordResetEmail } = require('../utils/mailHelper');
-    try {
-      await sendPasswordResetEmail(cleanEmail, resetUrl);
-    } catch (mailErr) {
-      console.error('[AuthService.forgotPassword] Mail send warning:', mailErr.message);
-    }
-
-    return { success: true, message: 'If an account exists for this email, a password reset link has been sent.' };
+    return { success: true, message: 'A 6-digit verification OTP has been sent to your email.' };
   }
 
-  async resetPassword(token, newPassword) {
-    const cleanToken = String(token || '').trim();
-    if (!cleanToken) {
-      throw new Error('Invalid or missing password reset token.');
+  async verifyResetOtp(email, otp) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanOtp = String(otp || '').trim();
+    if (!cleanEmail) {
+      throw new Error('Email address is required.');
     }
-    if (!newPassword || newPassword.length < 6) {
-      throw new Error('Password must be at least 6 characters long.');
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      throw new Error('Please enter a valid 6-digit OTP.');
     }
 
     const [rows] = await pool.execute(
-      `SELECT * FROM tb_password_resets WHERE token = ? AND expires_at > CURRENT_TIMESTAMP`,
-      [cleanToken]
+      `SELECT id FROM tb_password_resets WHERE LOWER(email) = LOWER(?) AND token = ? AND expires_at > CURRENT_TIMESTAMP LIMIT 1`,
+      [cleanEmail, cleanOtp]
     );
 
     if (rows.length === 0) {
-      throw new Error('Invalid or expired password reset link. Please request a new link.');
+      throw new Error('Invalid or expired OTP. Please check the code or request a new OTP.');
+    }
+
+    return { success: true, message: 'OTP verified successfully.' };
+  }
+
+  async resetPassword({ token, email, otp, password }) {
+    const cleanToken = String(token || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanOtp = String(otp || '').trim();
+
+    if (!password || password.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
+    let rows = [];
+    if (cleanEmail && cleanOtp) {
+      if (!/^\d{6}$/.test(cleanOtp)) {
+        throw new Error('Please enter a valid 6-digit OTP.');
+      }
+      [rows] = await pool.execute(
+        `SELECT * FROM tb_password_resets WHERE LOWER(email) = LOWER(?) AND token = ? AND expires_at > CURRENT_TIMESTAMP LIMIT 1`,
+        [cleanEmail, cleanOtp]
+      );
+    } else if (cleanToken) {
+      [rows] = await pool.execute(
+        `SELECT * FROM tb_password_resets WHERE token = ? AND expires_at > CURRENT_TIMESTAMP LIMIT 1`,
+        [cleanToken]
+      );
+    } else {
+      throw new Error('Please provide your email and 6-digit OTP (or reset token).');
+    }
+
+    if (rows.length === 0) {
+      throw new Error('Invalid or expired OTP / reset code. Please request a new OTP.');
     }
 
     const resetRecord = rows[0];
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const hashedPassword = await bcrypt.hash(password, 10);
 
     await pool.execute(
       `UPDATE tb_board_users SET password = ?, updated_at = CURRENT_TIMESTAMP WHERE LOWER(email) = LOWER(?)`,
       [hashedPassword, resetRecord.email]
     );
 
-    await pool.execute(`DELETE FROM tb_password_resets WHERE token = ?`, [cleanToken]);
+    await pool.execute(`DELETE FROM tb_password_resets WHERE LOWER(email) = LOWER(?)`, [resetRecord.email]);
 
     return { success: true, message: 'Password has been updated successfully.' };
   }
