@@ -86,20 +86,48 @@ class ContentService {
     return result.affectedRows > 0;
   }
 
+  async ensureCareerColumns() {
+    if (this._careerColsReady) return;
+    const colsToEnsure = [
+      ['experience', 'VARCHAR(160) NULL'],
+      ['qualification', 'VARCHAR(255) NULL'],
+      ['salary_range', 'VARCHAR(160) NULL'],
+    ];
+    let allOk = true;
+    try {
+      const [existingCols] = await pool.query('SHOW COLUMNS FROM `tb_web_careers`');
+      const existingSet = new Set((existingCols || []).map((r) => String(r.Field || '').toLowerCase()));
+      for (const [col, def] of colsToEnsure) {
+        if (!existingSet.has(col.toLowerCase())) {
+          await pool.query(`ALTER TABLE \`tb_web_careers\` ADD COLUMN \`${col}\` ${def}`);
+        }
+      }
+    } catch (e) {
+      allOk = false;
+      console.warn('[ContentService.ensureCareerColumns] warning:', e.message);
+    }
+    if (allOk) this._careerColsReady = true;
+  }
+
   // Careers
   async getCareers(orgCode) {
+    await this.ensureCareerColumns();
     const cleanOrg = orgCode ?? null;
     const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_CAREERS, [cleanOrg, cleanOrg]);
     return rows;
   }
 
   async createCareer(orgCode, data) {
+    await this.ensureCareerColumns();
     const cleanOrg = orgCode ?? null;
     const {
       title,
       department = null,
       location = null,
       employment_type = null,
+      experience = null,
+      qualification = null,
+      salary_range = null,
       description = null,
       requirements = null,
       apply_link = null,
@@ -112,6 +140,9 @@ class ContentService {
       department,
       location,
       employment_type,
+      experience,
+      qualification,
+      salary_range,
       description,
       requirements,
       apply_link,

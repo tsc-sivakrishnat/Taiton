@@ -38,15 +38,15 @@ const CONTENT_QUERIES = {
 
   // Careers
   GET_ALL_CAREERS: `
-    SELECT id, org_code, title, department, location, employment_type, description, requirements, apply_link, status, created_at, updated_at
+    SELECT id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, created_at, updated_at
     FROM tb_web_careers
     WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'archived'
     ORDER BY id DESC
   `,
 
   INSERT_CAREER: `
-    INSERT INTO tb_web_careers (org_code, title, department, location, employment_type, description, requirements, apply_link, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO tb_web_careers (org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `,
 
   DELETE_CAREER: `

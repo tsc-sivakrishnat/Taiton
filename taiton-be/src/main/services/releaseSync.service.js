@@ -134,6 +134,31 @@ class ReleaseSyncService {
     }
   }
 
+  async ensureProdCareersColumns() {
+    if (this._prodCareerColsReady === true) return true;
+    try {
+      const cols = [
+        ['experience', 'VARCHAR(160) NULL'],
+        ['qualification', 'VARCHAR(255) NULL'],
+        ['salary_range', 'VARCHAR(160) NULL'],
+        ['created_at', 'TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP'],
+      ];
+      const [existingCols] = await prodPool.query('SHOW COLUMNS FROM `tb_web_careers`');
+      const existingSet = new Set((existingCols || []).map((r) => String(r.Field || '').toLowerCase()));
+      for (const [colName, colDef] of cols) {
+        if (!existingSet.has(colName.toLowerCase())) {
+          await prodPool.query(`ALTER TABLE \`tb_web_careers\` ADD COLUMN \`${colName}\` ${colDef}`);
+        }
+      }
+      this._prodCareerColsReady = true;
+      return true;
+    } catch (e) {
+      console.warn('[ReleaseSyncService] Could not add columns to web_schema.tb_web_careers:', e.message);
+      this._prodCareerColsReady = false;
+      return false;
+    }
+  }
+
   // Fetch all items with status 'ready_to_live', 'approved', or deactivated items still live in production
   async getReadyToLiveItems(orgCode) {
     const cleanOrg = String(orgCode || '').trim();
@@ -1206,35 +1231,76 @@ class ReleaseSyncService {
           );
         }
       } else if (tableName === 'tb_web_careers') {
-        await prodPool.query(
-          `INSERT INTO tb_web_careers (id, org_code, title, department, location, employment_type, description, requirements, apply_link, status, content_version, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-           ON DUPLICATE KEY UPDATE 
-             org_code = VALUES(org_code),
-             title = VALUES(title),
-             department = VALUES(department),
-             location = VALUES(location),
-             employment_type = VALUES(employment_type),
-             description = VALUES(description),
-             requirements = VALUES(requirements),
-             apply_link = VALUES(apply_link),
-             status = VALUES(status),
-             content_version = VALUES(content_version),
-             synced_at = CURRENT_TIMESTAMP`,
-          [
-            row.id,
-            recordOrg,
-            row.title || '',
-            row.department || null,
-            row.location || null,
-            row.employment_type || null,
-            safeSqlJson(row.description),
-            safeSqlJson(row.requirements),
-            row.apply_link || null,
-            prodStatus,
-            row.content_version || 1,
-          ]
-        );
+        const hasCareerCols = await this.ensureProdCareersColumns();
+        if (hasCareerCols) {
+          await prodPool.query(
+            `INSERT INTO tb_web_careers (id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, content_version, created_at, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE 
+               org_code = VALUES(org_code),
+               title = VALUES(title),
+               department = VALUES(department),
+               location = VALUES(location),
+               employment_type = VALUES(employment_type),
+               experience = VALUES(experience),
+               qualification = VALUES(qualification),
+               salary_range = VALUES(salary_range),
+               description = VALUES(description),
+               requirements = VALUES(requirements),
+               apply_link = VALUES(apply_link),
+               status = VALUES(status),
+               content_version = VALUES(content_version),
+               created_at = COALESCE(VALUES(created_at), created_at),
+               synced_at = CURRENT_TIMESTAMP`,
+            [
+              row.id,
+              recordOrg,
+              row.title || '',
+              row.department || null,
+              row.location || null,
+              row.employment_type || null,
+              row.experience || null,
+              row.qualification || null,
+              row.salary_range || null,
+              safeSqlJson(row.description),
+              safeSqlJson(row.requirements),
+              row.apply_link || null,
+              prodStatus,
+              row.content_version || 1,
+              row.created_at || null,
+            ]
+          );
+        } else {
+          await prodPool.query(
+            `INSERT INTO tb_web_careers (id, org_code, title, department, location, employment_type, description, requirements, apply_link, status, content_version, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE 
+               org_code = VALUES(org_code),
+               title = VALUES(title),
+               department = VALUES(department),
+               location = VALUES(location),
+               employment_type = VALUES(employment_type),
+               description = VALUES(description),
+               requirements = VALUES(requirements),
+               apply_link = VALUES(apply_link),
+               status = VALUES(status),
+               content_version = VALUES(content_version),
+               synced_at = CURRENT_TIMESTAMP`,
+            [
+              row.id,
+              recordOrg,
+              row.title || '',
+              row.department || null,
+              row.location || null,
+              row.employment_type || null,
+              safeSqlJson(row.description),
+              safeSqlJson(row.requirements),
+              row.apply_link || null,
+              prodStatus,
+              row.content_version || 1,
+            ]
+          );
+        }
       } else if (tableName === 'tb_web_catalogs') {
         const hasPricedCol = await this.ensureProdCatalogsColumns();
         if (hasPricedCol) {
@@ -1846,10 +1912,18 @@ class ReleaseSyncService {
           );
         }
       } else if (tableName === 'tb_web_careers') {
-        await prodPool.query(
-          `UPDATE tb_web_careers SET org_code = ?, title = ?, department = ?, location = ?, employment_type = ?, description = ?, requirements = ?, apply_link = ?, status = ?, content_version = ? WHERE id = ?`,
-          [prev.org_code, prev.title, prev.department || null, prev.location || null, prev.employment_type || null, safeSqlJson(prev.description), safeSqlJson(prev.requirements), prev.apply_link || null, prev.status || 'live', prev.content_version || 1, recordId]
-        );
+        const hasCareerCols = await this.ensureProdCareersColumns();
+        if (hasCareerCols) {
+          await prodPool.query(
+            `UPDATE tb_web_careers SET org_code = ?, title = ?, department = ?, location = ?, employment_type = ?, experience = ?, qualification = ?, salary_range = ?, description = ?, requirements = ?, apply_link = ?, status = ?, content_version = ? WHERE id = ?`,
+            [prev.org_code, prev.title, prev.department || null, prev.location || null, prev.employment_type || null, prev.experience || null, prev.qualification || null, prev.salary_range || null, safeSqlJson(prev.description), safeSqlJson(prev.requirements), prev.apply_link || null, prev.status || 'live', prev.content_version || 1, recordId]
+          );
+        } else {
+          await prodPool.query(
+            `UPDATE tb_web_careers SET org_code = ?, title = ?, department = ?, location = ?, employment_type = ?, description = ?, requirements = ?, apply_link = ?, status = ?, content_version = ? WHERE id = ?`,
+            [prev.org_code, prev.title, prev.department || null, prev.location || null, prev.employment_type || null, safeSqlJson(prev.description), safeSqlJson(prev.requirements), prev.apply_link || null, prev.status || 'live', prev.content_version || 1, recordId]
+          );
+        }
       } else if (tableName === 'tb_web_catalogs') {
         await prodPool.query(
           `UPDATE tb_web_catalogs SET org_code = ?, name = ?, category = ?, file_url = ?, thumbnail_img = ?, status = ?, content_version = ? WHERE id = ?`,

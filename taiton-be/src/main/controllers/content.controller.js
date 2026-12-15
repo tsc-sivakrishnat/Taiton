@@ -373,6 +373,9 @@ class ContentController {
             department: r.department,
             location: r.location,
             employment_type: r.employment_type,
+            experience: r.experience || null,
+            qualification: r.qualification || null,
+            salary_range: r.salary_range || null,
             description: r.description,
             requirements: r.requirements,
             apply_link: r.apply_link,
@@ -1127,6 +1130,7 @@ class ContentController {
       }
 
       if (cleanType === 'careers' || cleanType === 'career') {
+        await contentService.ensureCareerColumns();
         const [rows] = await pool.execute(
           `SELECT * FROM tb_web_careers
            WHERE id = ?
@@ -1167,6 +1171,7 @@ class ContentController {
           location: r.location,
           employment_type: r.employment_type,
           experience: r.experience || null,
+          qualification: r.qualification || null,
           salary_range: r.salary_range || null,
           description: r.description || '',
           requirements: parsedReq,
@@ -1704,6 +1709,9 @@ class ContentController {
           department: payload?.department || null,
           location: payload?.location || null,
           employment_type: payload?.employment_type || null,
+          experience: payload?.experience || null,
+          qualification: payload?.qualification || null,
+          salary_range: payload?.salary_range || null,
           description: payload?.description || summary || null,
           requirements: Array.isArray(payload?.requirements) ? JSON.stringify(payload.requirements) : (payload?.requirements || null),
           apply_link: payload?.apply_email || payload?.apply_link || null,
@@ -2203,6 +2211,7 @@ class ContentController {
         });
 
       } else if (cleanType === 'careers' || cleanType === 'career') {
+        await contentService.ensureCareerColumns();
         let oldVal = null;
         try {
           const [oldRows] = await pool.execute(`SELECT * FROM tb_web_careers WHERE id = ?`, [id]);
@@ -2218,13 +2227,16 @@ class ContentController {
 
         await pool.execute(
           `UPDATE tb_web_careers
-           SET title = ?, department = ?, location = ?, employment_type = ?, description = ?, requirements = ?, apply_link = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+           SET title = ?, department = ?, location = ?, employment_type = ?, experience = ?, qualification = ?, salary_range = ?, description = ?, requirements = ?, apply_link = ?, status = ?, updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`,
           [
             title,
             payload?.department || null,
             payload?.location || null,
             payload?.employment_type || null,
+            payload?.experience || null,
+            payload?.qualification || null,
+            payload?.salary_range || null,
             careerDescription,
             careerRequirements,
             careerApplyLink,

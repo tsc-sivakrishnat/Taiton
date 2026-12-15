@@ -163,6 +163,9 @@ async function ensureSchema() {
         department varchar(120) DEFAULT NULL,
         location varchar(160) DEFAULT NULL,
         employment_type varchar(60) DEFAULT NULL,
+        experience varchar(160) DEFAULT NULL,
+        qualification varchar(255) DEFAULT NULL,
+        salary_range varchar(160) DEFAULT NULL,
         description longtext DEFAULT NULL,
         requirements longtext DEFAULT NULL,
         apply_link varchar(500) DEFAULT NULL,
@@ -364,6 +367,9 @@ async function ensureSchema() {
     try { await connection.query(`ALTER TABLE tb_pdt_variants MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_blogs MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_careers MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN experience varchar(160) DEFAULT NULL`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN qualification varchar(255) DEFAULT NULL`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN salary_range varchar(160) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_spaces MODIFY COLUMN status ENUM('draft','pending_approval','approved','ready_to_live','live','inactive','rejected','archived','deleted') NOT NULL DEFAULT 'draft'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_feed MODIFY COLUMN status ENUM('draft','pending_approval','approved','ready_to_live','live','inactive','archived','deleted') NOT NULL DEFAULT 'draft'`); } catch (e) { }
