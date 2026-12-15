@@ -1905,8 +1905,8 @@ class ContentController {
         const rawRel = payload?.related_pdts || payload?.related_products;
         const relatedPdtsStr = rawRel
           ? (typeof rawRel === 'object'
-              ? JSON.stringify(rawRel)
-              : JSON.stringify(String(rawRel).split(',').map((s) => s.trim()).filter(Boolean)))
+            ? JSON.stringify(rawRel)
+            : JSON.stringify(String(rawRel).split(',').map((s) => s.trim()).filter(Boolean)))
           : null;
 
         await pool.execute(
@@ -2450,8 +2450,8 @@ class ContentController {
         const rawRel = payload?.related_pdts || payload?.related_products;
         const relatedPdtsStr = rawRel
           ? (typeof rawRel === 'object'
-              ? JSON.stringify(rawRel)
-              : JSON.stringify(String(rawRel).split(',').map((s) => s.trim()).filter(Boolean)))
+            ? JSON.stringify(rawRel)
+            : JSON.stringify(String(rawRel).split(',').map((s) => s.trim()).filter(Boolean)))
           : null;
 
         await pool.execute(

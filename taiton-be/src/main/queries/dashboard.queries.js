@@ -15,9 +15,7 @@ const DASHBOARD_QUERIES = {
   GET_CATEGORY_COUNT_BY_ORG: `
     SELECT COUNT(*) as count FROM tb_pdt_categories WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'deleted' AND status != 'archived'
   `,
-  GET_SUBCATEGORY_COUNT_BY_ORG: `
-    SELECT COUNT(*) as count FROM tb_pdt_subcategories WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'deleted' AND status != 'archived'
-  `,
+
   GET_VARIANT_COUNT_BY_ORG: `
     SELECT COUNT(*) as count FROM tb_pdt_variants WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'deleted' AND status != 'archived'
   `,
