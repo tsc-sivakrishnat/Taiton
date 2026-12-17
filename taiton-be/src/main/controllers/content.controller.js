@@ -32,6 +32,31 @@ async function ensureColorSchemaColumns() {
   if (allOk) _colorColsReady = true;
 }
 
+let _productStatusReady = false;
+async function ensureProductStatusEnum() {
+  if (_productStatusReady) return;
+  try {
+    await pool.query(
+      `ALTER TABLE tb_pdt_products MODIFY COLUMN status ENUM('draft','pending_seo','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`
+    );
+    _productStatusReady = true;
+  } catch (e) {
+    console.warn('[ensureProductStatusEnum] warning:', e.message);
+  }
+}
+
+function resolveAlignedProductThumbnail({ variantImg, productImg, commonImgs, variantExtraImgs } = {}) {
+  if (variantImg && String(variantImg).trim()) return String(variantImg).trim();
+  if (productImg && String(productImg).trim()) return String(productImg).trim();
+  if (Array.isArray(commonImgs) && commonImgs.length > 0 && String(commonImgs[0] || '').trim()) {
+    return String(commonImgs[0]).trim();
+  }
+  if (Array.isArray(variantExtraImgs) && variantExtraImgs.length > 0 && String(variantExtraImgs[0] || '').trim()) {
+    return String(variantExtraImgs[0]).trim();
+  }
+  return '';
+}
+
 async function resolveCommonsColorIdsAndNames(orgCode, { colourIdsInput, coloursInput, defaultColourInput, defaultColourIdInput } = {}) {
   await ensureColorSchemaColumns();
   const [commonsRows] = await pool.execute(
@@ -649,9 +674,53 @@ class ContentController {
         const [countRows] = await pool.execute(countSql, countParams);
         const total = countRows[0]?.total || rows.length;
 
+        const productIds = rows.map((r) => Number(r.id)).filter(Boolean);
+        const dbVariantsMap = new Map();
+        if (productIds.length > 0) {
+          try {
+            const [vRows] = await pool.query(
+              `SELECT pdt_id, var_code, name, colour, primary_img, imgs, sort_order, id
+               FROM tb_pdt_variants
+               WHERE pdt_id IN (${productIds.map(() => '?').join(',')})
+                 AND LOWER(status) != 'deleted'
+               ORDER BY sort_order ASC, id ASC`,
+              productIds
+            );
+            for (const vr of vRows) {
+              const pid = Number(vr.pdt_id);
+              if (!dbVariantsMap.has(pid)) dbVariantsMap.set(pid, []);
+              dbVariantsMap.get(pid).push({
+                variantId: vr.var_code || '',
+                variantName: vr.name || '',
+                variantDisplay: vr.primary_img || '',
+                primary_img: vr.primary_img || '',
+                imgs: safeJsonParse(vr.imgs, []),
+                colour: vr.colour || '',
+              });
+            }
+          } catch (vErr) { }
+        }
+
         const items = rows.map((r) => {
-          const parsedVariants = safeJsonParse(r.variants, []);
+          const infoVariants = safeJsonParse(r.variants, []);
+          const tableVariants = dbVariantsMap.get(Number(r.id)) || [];
+          const parsedVariants = tableVariants.length > 0 ? tableVariants : (Array.isArray(infoVariants) ? infoVariants : []);
           const parsedKits = safeJsonParse(r.kits, []);
+          const defColKey = String(r.default_colour || '').trim().toLowerCase();
+          const defVar = defColKey
+            ? parsedVariants.find((v) =>
+                [v.colour, v.variantName, v.name].some((val) => String(val || '').trim().toLowerCase() === defColKey)
+              )
+            : parsedVariants[0];
+          const parsedOtherImgs = safeJsonParse(r.pdt_imgs, []);
+          const defVarImg = defVar?.primary_img || defVar?.variantDisplay || parsedVariants.find((v) => v.primary_img || v.variantDisplay)?.primary_img || parsedVariants.find((v) => v.variantDisplay)?.variantDisplay || '';
+          const defVarExtraImgs = Array.isArray(defVar?.imgs) ? defVar.imgs : (parsedVariants.find((v) => Array.isArray(v.imgs) && v.imgs.length > 0)?.imgs || []);
+          const resolvedProductImg = resolveAlignedProductThumbnail({
+            variantImg: defVarImg,
+            productImg: r.primary_img,
+            commonImgs: Array.isArray(parsedOtherImgs) ? parsedOtherImgs : [],
+            variantExtraImgs: defVarExtraImgs,
+          });
           return {
             id: r.id,
             sort_order: r.sort_order || r.id,
@@ -669,7 +738,7 @@ class ContentController {
               sub_cat_id: r.parent_id,
               productCode: r.pdt_code,
               price: r.price ?? 0,
-              product_image: r.primary_img,
+              product_image: resolvedProductImg || null,
               productDescription: r.desc,
               product_features: safeJsonParse(r.features, null),
               product_specifications: safeJsonParse(r.specs, null),
@@ -677,8 +746,8 @@ class ContentController {
               acces: safeJsonParse(r.acces, r.acces || ''),
               related_pdts: safeJsonParse(r.related_pdts, r.related_pdts || ''),
               other_images: safeJsonParse(r.pdt_imgs, []),
-              has_variants: Array.isArray(parsedVariants) && parsedVariants.length > 0 ? 'yes' : 'no',
-              variants: Array.isArray(parsedVariants) ? parsedVariants : [],
+              has_variants: parsedVariants.length > 0 ? 'yes' : 'no',
+              variants: parsedVariants,
               brand: r.brand || '',
               default_colour: r.default_colour || '',
               colours: safeJsonParse(r.colours, []),
@@ -1498,13 +1567,15 @@ class ContentController {
         if (!Array.isArray(parsedVariants) || parsedVariants.length === 0) {
           try {
             const [tbVars] = await pool.execute(
-              `SELECT var_code, name, colour, primary_img FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(status) != 'deleted' ORDER BY sort_order ASC, id ASC`,
+              `SELECT var_code, name, colour, primary_img, imgs FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(status) != 'deleted' ORDER BY sort_order ASC, id ASC`,
               [r.id]
             );
             parsedVariants = tbVars.map((v) => ({
               variantId: v.var_code || '',
               variantName: v.name || '',
               variantDisplay: v.primary_img || '',
+              primary_img: v.primary_img || '',
+              imgs: safeJsonParse(v.imgs, []),
               colour: v.colour || '',
               sku: v.var_code || '',
             }));
@@ -1650,14 +1721,15 @@ class ContentController {
       const user = extractUserFromReq(req);
       const rawOrgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
       const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
-      const title = req.body.title || req.body.name || req.body.page_name || 'Untitled';
+      const cleanType = String(type || '').toLowerCase();
+      const title = cleanType === 'variant'
+        ? String(req.body.title ?? req.body.name ?? '').trim()
+        : (req.body.title || req.body.name || req.body.page_name || 'Untitled');
       const summary = req.body.summary || req.body.description || null;
       const status = req.body.status || 'draft';
       const payload = req.body.payload || req.body;
       const view = req.body.view || payload?.view || 'view';
       const currentUser = await getUserFullName(req);
-
-      const cleanType = String(type || '').toLowerCase();
 
       if (cleanType === 'spaces' || cleanType === 'space' || cleanType === 'explore_spaces' || cleanType === 'explore_space') {
         return spacesController.createSpace(req, res);
@@ -1791,7 +1863,7 @@ class ContentController {
         const bannerImg = payload?.banner_img || payload?.banner_image || null;
         const catalogId = payload?.catalog_id ? Number(payload.catalog_id) : null;
         const parentId = Number(payload?.parent_id || payload?.parent_cat_id || 0);
-        const descText = payload?.description || summary || '';
+        const descText = payload?.description !== undefined ? (payload.description || '') : (summary || '');
         const urlSlug = payload?.url_slug || payload?.urlSlug || payload?.slug || title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
 
         let levelPrefix = 'cat';
@@ -1876,6 +1948,7 @@ class ContentController {
 
       } else if (type === 'product') {
         await ensureColorSchemaColumns();
+        await ensureProductStatusEnum();
         const parentId = Number(payload?.parent_id || payload?.sub_sub_cat_id || payload?.sub_cat_id || payload?.cat_id) || 1;
         const pdtCode = String(payload?.productCode || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
         const primaryImg = payload?.product_image || null;
@@ -1923,22 +1996,24 @@ class ContentController {
         );
 
         try {
-          const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || summary || title;
-          const focusKw = payload?.focus_keyword || null;
-          const secKw = payload?.secondary_keywords || null;
+          const seoTitle = String(payload?.seo_meta_title || '').trim();
+          const seoDesc = String(payload?.seo_meta_description || '').trim();
+          const focusKw = payload?.focus_keyword ? String(payload.focus_keyword).trim() : null;
+          const secKw = payload?.secondary_keywords ? String(payload.secondary_keywords).trim() : null;
           const imgAlt = payload?.image_alt_text || null;
           const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
 
-          const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
-          const routeId = rRows[0]?.id || 1;
+          if (seoTitle || seoDesc || focusKw || secKw || payload?.canonical_url) {
+            const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+            const routeId = rRows[0]?.id || 1;
 
-          await pool.execute(
-            `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
-            [orgCode, routeId, `prd-${insertId}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, payload?.canonical_url || null, payload?.og_title || seoTitle, payload?.og_description || seoDesc]
-          );
+            await pool.execute(
+              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
+              [orgCode, routeId, `prd-${insertId}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, payload?.canonical_url || null, payload?.og_title || seoTitle || null, payload?.og_description || seoDesc || null]
+            );
+          }
         } catch (seoErr) {
           console.error('[ContentController.createContent] Warning - tb_web_seo insert failed for product:', seoErr.message);
         }
@@ -2119,7 +2194,9 @@ class ContentController {
       const user = extractUserFromReq(req);
       const rawOrgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
       const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
-      const title = req.body.title || req.body.name || 'Untitled';
+      const title = cleanType === 'variant'
+        ? String(req.body.title ?? req.body.name ?? '').trim()
+        : (req.body.title || req.body.name || 'Untitled');
       const summary = req.body.summary || null;
       const requestedStatus = String(req.body.status || '').toLowerCase();
       const isDeactivating = ['inactive', 'deleted', 'archived'].includes(requestedStatus);
@@ -2357,7 +2434,7 @@ class ContentController {
         const catalogId = payload?.catalog_id ? Number(payload.catalog_id) : null;
         const itemType = payload?.type || (cleanType === 'subcategory' ? 'sub category' : 'category');
         const parentId = Number(payload?.parent_id || payload?.parent_cat_id || 0);
-        const descText = payload?.description || summary || '';
+        const descText = payload?.description !== undefined ? (payload.description || '') : (summary || '');
         const nextView = payload?.view || req.body?.view || oldVal?.view || 'view';
         const urlSlug = payload?.url_slug !== undefined ? payload.url_slug : (oldVal?.url_slug || null);
 
@@ -2414,6 +2491,7 @@ class ContentController {
 
       } else if (type === 'product') {
         await ensureColorSchemaColumns();
+        await ensureProductStatusEnum();
         let oldVal = null;
         try {
           const [oldPdtRows] = await pool.execute(
@@ -2472,16 +2550,16 @@ class ContentController {
         );
 
         try {
-          const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || pdtDesc || summary || title;
-          const focusKw = payload?.focus_keyword || null;
-          const secKw = payload?.secondary_keywords || null;
+          const seoTitle = String(payload?.seo_meta_title || '').trim();
+          const seoDesc = String(payload?.seo_meta_description || '').trim();
+          const focusKw = payload?.focus_keyword ? String(payload.focus_keyword).trim() : null;
+          const secKw = payload?.secondary_keywords ? String(payload.secondary_keywords).trim() : null;
           const imgAlt = payload?.image_alt_text || null;
           const relPdts = relatedPdtsStr || null;
           const robotTag = payload?.robot || 'index, follow';
           const canonicalUrl = payload?.canonical_url || null;
-          const ogTitle = payload?.og_title || seoTitle;
-          const ogDesc = payload?.og_description || seoDesc;
+          const ogTitle = payload?.og_title || seoTitle || null;
+          const ogDesc = payload?.og_description || seoDesc || null;
 
           const [uRes] = await pool.execute(
             `UPDATE tb_web_seo
@@ -2491,7 +2569,7 @@ class ContentController {
             [seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `prd-${id}`, String(id), title, orgCode]
           );
 
-          if (uRes.affectedRows === 0) {
+          if (uRes.affectedRows === 0 && (seoTitle || seoDesc || focusKw || secKw || canonicalUrl)) {
             const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
             const routeId = rRows[0]?.id || 1;
             await pool.execute(
@@ -3410,7 +3488,7 @@ class ContentController {
           }
           const payload = {
             type: 'table',
-            headerPos: 'top',
+            headerPos: rowHeaders.length > 0 ? (colHeaders.length > 0 ? 'both' : 'left') : 'top',
             data: {
               headers: colHeaders,
               rowHeaders,
@@ -3431,7 +3509,7 @@ class ContentController {
         try {
           const origPdtId = data['Product ID'] || data['Product Code'];
           const pdtId = await resolveProductId(origPdtId);
-          const varName = data['Varient Name'];
+          const varName = String(data['Varient Name'] || data['Variant Name'] || '').trim();
           const varCode = data['Varient Code'] || `VAR-${Date.now()}`;
           const sku = data['SKU'] || varCode;
           const price = Number(data['Price']) || 0;
@@ -3440,13 +3518,6 @@ class ContentController {
           const rawPrimaryImg = data['Varient Primary Image Name'] || null;
           const primaryImg = resolveImage(rawPrimaryImg);
           const otherVarImgs = resolveMultipleImages(data['Varient Other Image Names  ( comma Seperated)']);
-
-          if (!varName) {
-            failedCount++;
-            annotateRowStatus(varSheet, rowNumber, false, 'Variant Name is required');
-            report.push({ sheet: 'varients', rowNum: rowNumber, status: 'failed', reason: 'Variant Name is required' });
-            continue;
-          }
 
           if (!pdtId) {
             failedCount++;
