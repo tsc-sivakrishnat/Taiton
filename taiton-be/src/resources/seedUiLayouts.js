@@ -247,7 +247,7 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
           ]
         : []),
 
-      // === Exhibitions and Events Page Component ===
+      // === Exhibitions and Events Page Components ===
       ...(eventsRouteId
         ? [
             {
@@ -267,6 +267,26 @@ async function seedUiLayouts(connection, prodPool = null, options = {}) {
                 title: 'Exhibitions & Events',
                 selectedBlogIds: [],
                 items: [],
+              },
+            },
+            {
+              pageRouteId: eventsRouteId,
+              componentKey: 'upcoming-events',
+              label: 'Upcoming Events',
+              sortOrder: 2,
+              templates: [
+                {
+                  templateKey: 'upcoming-events-showcase',
+                  label: 'Upcoming Events Showcase',
+                  schema: { type: 'upcoming_events' },
+                },
+              ],
+              defaultConfig: {
+                layoutId: 'upcoming-events-showcase',
+                kicker: 'UPCOMING EVENTS',
+                title: 'NEXT EVENT',
+                subtitle: 'Join us at the next exhibition',
+                events: [],
               },
             },
           ]

@@ -430,6 +430,7 @@ class ContentController {
             name: r.name,
             catalog_name: r.name,
             category: r.category,
+            orientation: String(r.orientation || '').toLowerCase() === 'landscape' ? 'landscape' : 'portrait',
             file_url: r.file_url,
             thumbnail_img: r.thumbnail_img,
             status: r.status,
@@ -1294,6 +1295,7 @@ class ContentController {
           catalog_id: `cat-${r.id}`,
           catalog_name: r.name,
           category: r.category,
+          orientation: String(r.orientation || '').toLowerCase() === 'landscape' ? 'landscape' : 'portrait',
           edition: r.edition || '',
           page_count: r.page_count || '',
           updated_badge: r.updated_badge || '',
@@ -1819,6 +1821,7 @@ class ContentController {
         const catalogData = {
           name: title || payload?.catalog_name || payload?.name || 'Untitled Catalog',
           category: payload?.category || payload?.catalog_category || null,
+          orientation: String(payload?.orientation || '').trim().toLowerCase() === 'landscape' ? 'landscape' : 'portrait',
           edition: payload?.edition || null,
           page_count: payload?.page_count || null,
           updated_badge: payload?.updated_badge || null,
@@ -2384,10 +2387,11 @@ class ContentController {
           ? (rawGroups.length > 0 ? JSON.stringify(rawGroups) : null)
           : (rawGroups ? String(rawGroups) : (oldVal?.page_groups || null));
         await pool.execute(
-          `UPDATE tb_web_catalogs SET name = ?, category = ?, edition = ?, page_count = ?, updated_badge = ?, summary = ?, file_url = ?, file_url_priced = ?, thumbnail_img = ?, publish_year = ?, product_page_thumbnail = ?, page_name = ?, image_1 = ?, image_2 = ?, page_groups = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          `UPDATE tb_web_catalogs SET name = ?, category = ?, orientation = ?, edition = ?, page_count = ?, updated_badge = ?, summary = ?, file_url = ?, file_url_priced = ?, thumbnail_img = ?, publish_year = ?, product_page_thumbnail = ?, page_name = ?, image_1 = ?, image_2 = ?, page_groups = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [
             title,
             payload.category || null,
+            String(payload.orientation || oldVal?.orientation || '').trim().toLowerCase() === 'landscape' ? 'landscape' : 'portrait',
             payload.edition || null,
             payload.page_count || null,
             payload.updated_badge || null,
@@ -3766,6 +3770,9 @@ class ContentController {
           if (itemType.includes('career') || itemType.includes('job') || r.table_name === 'tb_web_careers') {
             return rPath.includes('career') || rName.includes('career') || rPath.includes('job') || rName.includes('job') || rule.route_id === 14;
           }
+          if (itemType.includes('web_notification') || r.table_name === 'tb_web_notifications') {
+            return rPath.includes('web-notification') || rName.includes('web notification');
+          }
           if (itemType.includes('catalog') || r.table_name === 'tb_web_catalogs') {
             return rPath.includes('catalog') || rName.includes('catalog') || rule.route_id === 13;
           }
@@ -3979,6 +3986,8 @@ class ContentController {
         await pool.execute(`UPDATE tb_web_spaces SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
       } else if (targetTable === 'tb_web_videos' || type === 'video' || type === 'videos') {
         await pool.execute(`UPDATE tb_web_videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+      } else if (targetTable === 'tb_web_notifications' || type === 'web_notification' || type === 'web_notifications') {
+        await pool.execute(`UPDATE tb_web_notifications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
       } else if (targetTable === 'tb_web_seo' || type === 'seo' || type === 'seo_page') {
         await pool.execute(`UPDATE tb_web_seo SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
       } else if (targetTable === 'tb_ui_component_content' || type === 'ui_layout' || type === 'ui-layout') {

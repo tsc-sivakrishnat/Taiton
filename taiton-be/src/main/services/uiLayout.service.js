@@ -23,7 +23,33 @@ class UiLayoutService {
       throw new Error(`Page not found with identifier: ${pageId}`);
     }
 
-    const components = await uiLayoutQueries.getComponentsByPageRouteId(page.id);
+    let components = await uiLayoutQueries.getComponentsByPageRouteId(page.id);
+    const normPageRoute = String(page.route || '').toLowerCase();
+    const normPageName = String(page.name || '').toLowerCase();
+    const isEventsPage = normPageRoute === '/events' || normPageRoute === '/exhibitions-events' || normPageName.includes('exhibition') || normPageName.includes('event');
+    if (isEventsPage && !components.some((c) => c.component_key === 'upcoming-events')) {
+      try {
+        const { pool, prodPool } = require('../../resources/connection');
+        const [insComp] = await pool.query(
+          `INSERT INTO tb_ui_components (component_key, label, page_route_id, status) VALUES ('upcoming-events', 'Upcoming Events', ?, 'active')`,
+          [Number(page.id)]
+        );
+        const compId = insComp.insertId;
+        await pool.query(
+          `INSERT INTO tb_ui_templates (component_id, template_key, label, schema_json, status) VALUES (?, 'upcoming-events-showcase', 'Upcoming Events Showcase', ?, 'active')`,
+          [compId, JSON.stringify({ type: 'upcoming_events' })]
+        );
+        if (prodPool) {
+          await prodPool.query(
+            `INSERT IGNORE INTO tb_ui_components (id, component_key, label, page_route_id, status) VALUES (?, 'upcoming-events', 'Upcoming Events', ?, 'active')`,
+            [compId, Number(page.id)]
+          );
+        }
+        components = await uiLayoutQueries.getComponentsByPageRouteId(page.id);
+      } catch (e) {
+        console.warn('[UiLayoutService] Could not auto-ensure upcoming-events component:', e.message);
+      }
+    }
     // Exclude static sections (5 pillars bar and Solutions / Application Areas) from cPanel management
     const manageableComponents = components.filter((c) => {
       const k = String(c.component_key || c.label || '').toLowerCase().trim();

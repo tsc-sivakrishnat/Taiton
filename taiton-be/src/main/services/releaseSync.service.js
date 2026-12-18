@@ -113,6 +113,7 @@ class ReleaseSyncService {
     if (this._prodCatalogColsReady === true) return true;
     try {
       const cols = [
+        ['orientation', "VARCHAR(20) NOT NULL DEFAULT 'portrait'"],
         ['file_url_priced', 'VARCHAR(500) NULL'],
         ['edition', 'VARCHAR(120) NULL'],
         ['page_count', 'VARCHAR(120) NULL'],
@@ -285,6 +286,34 @@ class ReleaseSyncService {
       videos = vidRows;
     } catch (e) { }
 
+    // 12b. Web Notifications (auto-expire after 7 days)
+    let webNotifications = [];
+    try {
+      await pool.query(
+        `UPDATE tb_web_notifications
+         SET status = 'inactive'
+         WHERE status IN ('live', 'ready_to_live', 'approved')
+           AND COALESCE(updated_at, created_at) < DATE_SUB(NOW(), INTERVAL 7 DAY)`
+      );
+      if (prodPool) {
+        await prodPool.query(
+          `UPDATE tb_web_notifications
+           SET status = 'inactive'
+           WHERE status = 'live'
+             AND COALESCE(updated_at, created_at) < DATE_SUB(NOW(), INTERVAL 7 DAY)`
+        );
+      }
+    } catch (_) {}
+    try {
+      const [notifRows] = await pool.query(
+        `SELECT id, org_code, title as name, COALESCE(description, link, '') as summary, 'web_notification' as type, status, view, updated_at, content_version
+         FROM tb_web_notifications
+         WHERE status IN ${syncStatuses} ${orgWhere}`,
+        params
+      );
+      webNotifications = notifRows;
+    } catch (e) { }
+
     // 13. Site Settings (e.g. Storefront Product Price Visibility)
     let siteSettings = [];
     try {
@@ -361,6 +390,7 @@ class ReleaseSyncService {
       ...uiLayouts,
       ...spaces,
       ...videos,
+      ...webNotifications,
       ...siteSettings,
     ];
 
@@ -425,6 +455,7 @@ class ReleaseSyncService {
       uiLayouts: byType('ui_layout'),
       spaces: byType('space'),
       videos: byType('video'),
+      webNotifications: byType('web_notification'),
       commonsColors: byType('commons_color'),
       siteSettings: byType('site_setting'),
       site_settings: byType('site_setting'),
@@ -454,6 +485,9 @@ class ReleaseSyncService {
       explore_space: 'tb_web_spaces',
       video: 'tb_web_videos',
       videos: 'tb_web_videos',
+      web_notification: 'tb_web_notifications',
+      web_notifications: 'tb_web_notifications',
+      notification: 'tb_web_notifications',
       site_setting: 'tb_web_settings',
       site_settings: 'tb_web_settings',
     };
@@ -489,6 +523,7 @@ class ReleaseSyncService {
       { name: 'tb_web_spaces', query: `SELECT * FROM tb_web_spaces ${orgWhere}` },
       { name: 'tb_web_space_hotspots', query: `SELECT h.* FROM tb_web_space_hotspots h JOIN tb_web_spaces s ON h.space_id = s.id ${isAll ? '' : 'WHERE s.org_code = ?'}` },
       { name: 'tb_web_videos', query: `SELECT * FROM tb_web_videos ${orgWhere}` },
+      { name: 'tb_web_notifications', query: `SELECT * FROM tb_web_notifications ${orgWhere}` },
     ];
 
     const snapshotData = { orgCode: cleanOrg, timestamp, tables: {} };
@@ -563,6 +598,7 @@ class ReleaseSyncService {
       ui_layout: 0,
       space: 0,
       video: 0,
+      web_notification: 0,
       site_setting: 0,
     };
 
@@ -1303,14 +1339,16 @@ class ReleaseSyncService {
         }
       } else if (tableName === 'tb_web_catalogs') {
         const hasPricedCol = await this.ensureProdCatalogsColumns();
+        const catOrientation = String(row.orientation || '').trim().toLowerCase() === 'landscape' ? 'landscape' : 'portrait';
         if (hasPricedCol) {
           await prodPool.query(
-            `INSERT INTO tb_web_catalogs (id, org_code, name, category, edition, page_count, updated_badge, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            `INSERT INTO tb_web_catalogs (id, org_code, name, category, orientation, edition, page_count, updated_badge, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, content_version, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
              ON DUPLICATE KEY UPDATE 
                org_code = VALUES(org_code),
                name = VALUES(name),
                category = VALUES(category),
+               orientation = VALUES(orientation),
                edition = VALUES(edition),
                page_count = VALUES(page_count),
                updated_badge = VALUES(updated_badge),
@@ -1331,6 +1369,7 @@ class ReleaseSyncService {
               recordOrg,
               row.name || '',
               row.category || null,
+              catOrientation,
               row.edition || null,
               row.page_count || null,
               row.updated_badge || null,
@@ -1613,6 +1652,80 @@ class ReleaseSyncService {
             row.video_url || '',
             row.featured_type || 'none',
             row.featured_tag || null,
+            row.view || 'view',
+            spaceProdStatus,
+            row.sort_order || 0,
+            row.content_version || 1,
+            row.created_by || 0,
+            row.created_by_name || null,
+            row.created_at || new Date(),
+          ]
+        );
+      } else if (tableName === 'tb_web_notifications' || type === 'web_notification' || type === 'web_notifications') {
+        await prodPool.query(`
+          CREATE TABLE IF NOT EXISTS tb_web_notifications (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            org_code varchar(50) NOT NULL DEFAULT 'taiton',
+            title varchar(255) NOT NULL,
+            description text DEFAULT NULL,
+            link varchar(1000) DEFAULT NULL,
+            image_url varchar(1000) DEFAULT NULL,
+            view enum('view','hide') NOT NULL DEFAULT 'view',
+            status varchar(50) NOT NULL DEFAULT 'live',
+            sort_order int(11) NOT NULL DEFAULT 0,
+            content_version int(11) NOT NULL DEFAULT 1,
+            created_by bigint(20) unsigned DEFAULT 0,
+            created_by_name varchar(160) DEFAULT NULL,
+            created_at timestamp NOT NULL DEFAULT current_timestamp(),
+            updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+            PRIMARY KEY (id),
+            KEY ix_web_notif_org_status (org_code, status)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
+        try {
+          const [prodNotifCols] = await prodPool.query('SHOW COLUMNS FROM `tb_web_notifications`');
+          const prodNotifSet = new Set((prodNotifCols || []).map((r) => String(r.Field || '').toLowerCase()));
+          for (const [colName, colDef] of [
+            ['org_code', "varchar(50) NOT NULL DEFAULT 'taiton'"],
+            ['title', 'varchar(255) NOT NULL'],
+            ['description', 'text DEFAULT NULL'],
+            ['link', 'varchar(1000) DEFAULT NULL'],
+            ['image_url', 'varchar(1000) DEFAULT NULL'],
+            ['view', "enum('view','hide') NOT NULL DEFAULT 'view'"],
+            ['status', "varchar(50) NOT NULL DEFAULT 'live'"],
+            ['sort_order', 'int(11) NOT NULL DEFAULT 0'],
+            ['content_version', 'int(11) NOT NULL DEFAULT 1'],
+            ['created_by', 'bigint(20) unsigned DEFAULT 0'],
+            ['created_by_name', 'varchar(160) DEFAULT NULL'],
+            ['created_at', 'timestamp NOT NULL DEFAULT current_timestamp()'],
+            ['updated_at', 'timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()'],
+          ]) {
+            if (!prodNotifSet.has(colName.toLowerCase())) {
+              await prodPool.query(`ALTER TABLE \`tb_web_notifications\` ADD COLUMN \`${colName}\` ${colDef}`);
+            }
+          }
+        } catch (_) {}
+        await prodPool.query(
+          `INSERT INTO tb_web_notifications (id, org_code, title, description, link, image_url, view, status, sort_order, content_version, created_by, created_by_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON DUPLICATE KEY UPDATE
+             org_code = VALUES(org_code),
+             title = VALUES(title),
+             description = VALUES(description),
+             link = VALUES(link),
+             image_url = VALUES(image_url),
+             view = VALUES(view),
+             status = VALUES(status),
+             sort_order = VALUES(sort_order),
+             content_version = VALUES(content_version),
+             updated_at = CURRENT_TIMESTAMP`,
+          [
+            row.id,
+            recordOrg,
+            row.title,
+            row.description || null,
+            row.link || null,
+            row.image_url || null,
             row.view || 'view',
             spaceProdStatus,
             row.sort_order || 0,
@@ -1926,8 +2039,8 @@ class ReleaseSyncService {
         }
       } else if (tableName === 'tb_web_catalogs') {
         await prodPool.query(
-          `UPDATE tb_web_catalogs SET org_code = ?, name = ?, category = ?, file_url = ?, thumbnail_img = ?, status = ?, content_version = ? WHERE id = ?`,
-          [prev.org_code, prev.name, prev.category || null, prev.file_url, safeSqlJson(prev.thumbnail_img), prev.status || 'live', prev.content_version || 1, recordId]
+          `UPDATE tb_web_catalogs SET org_code = ?, name = ?, category = ?, orientation = ?, file_url = ?, thumbnail_img = ?, status = ?, content_version = ? WHERE id = ?`,
+          [prev.org_code, prev.name, prev.category || null, prev.orientation || 'portrait', prev.file_url, safeSqlJson(prev.thumbnail_img), prev.status || 'live', prev.content_version || 1, recordId]
         );
       } else if (tableName === 'tb_web_seo') {
         await prodPool.query(
@@ -1948,6 +2061,11 @@ class ReleaseSyncService {
         await prodPool.query(
           `UPDATE tb_web_videos SET org_code = ?, title = ?, subtitle = ?, category = ?, sub_category = ?, year = ?, duration = ?, description = ?, thumbnail_img = ?, video_url = ?, featured_type = ?, featured_tag = ?, view = ?, status = ?, sort_order = ?, content_version = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [prev.org_code, prev.title, prev.subtitle || null, prev.category || 'products', prev.sub_category || null, prev.year || null, prev.duration || null, prev.description || null, prev.thumbnail_img || null, prev.video_url || '', prev.featured_type || 'none', prev.featured_tag || null, prev.view || 'view', prev.status || 'live', prev.sort_order || 0, prev.content_version || 1, recordId]
+        );
+      } else if (tableName === 'tb_web_notifications') {
+        await prodPool.query(
+          `UPDATE tb_web_notifications SET org_code = ?, title = ?, description = ?, link = ?, image_url = ?, view = ?, status = ?, sort_order = ?, content_version = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [prev.org_code, prev.title, prev.description || null, prev.link || null, prev.image_url || null, prev.view || 'view', prev.status || 'live', prev.sort_order || 0, prev.content_version || 1, recordId]
         );
       } else if (tableName === 'tb_ui_component_content') {
         const contentStr = typeof prev.content_json === 'object' ? JSON.stringify(prev.content_json) : (prev.content_json || '{}');

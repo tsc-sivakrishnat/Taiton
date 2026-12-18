@@ -166,6 +166,7 @@ class ContentService {
   async ensureCatalogColumns() {
     if (this._catalogColsReady) return;
     const colsToEnsure = [
+      ['orientation', "VARCHAR(20) NOT NULL DEFAULT 'portrait'"],
       ['edition', 'VARCHAR(120) NULL'],
       ['page_count', 'VARCHAR(120) NULL'],
       ['updated_badge', 'VARCHAR(120) NULL'],
@@ -203,6 +204,7 @@ class ContentService {
     const {
       name,
       category = null,
+      orientation = 'portrait',
       edition = null,
       page_count = null,
       updated_badge = null,
@@ -219,10 +221,13 @@ class ContentService {
       status = 'draft',
     } = data;
 
+    const normalizedOrientation = String(orientation || '').trim().toLowerCase() === 'landscape' ? 'landscape' : 'portrait';
+
     const [result] = await pool.execute(CONTENT_QUERIES.INSERT_CATALOG, [
       cleanOrg,
       name,
       category,
+      normalizedOrientation,
       edition || null,
       page_count || null,
       updated_badge || null,

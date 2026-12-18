@@ -340,18 +340,20 @@ async function ensureSchema() {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
 
-    const [existingRoles] = await connection.query(`SELECT COUNT(*) as cnt FROM tb_board_roles WHERE org_code = 'taiton'`);
-    if (existingRoles[0]?.cnt === 0) {
-      await connection.query(`
-        INSERT INTO tb_board_roles (org_code, role, label, status) VALUES
-        ('taiton', 'organization_admin', 'Organization Admin', 'active'),
-        ('taiton', 'super_admin', 'Super Admin', 'active'),
-        ('taiton', 'manager', 'Manager', 'active'),
-        ('taiton', 'super_employee', 'Super Employee', 'active'),
-        ('taiton', 'employee', 'Employee', 'active'),
-        ('taiton', 'viewer', 'Viewer', 'active')
-      `);
-    }
+    try {
+      const [existingRoles] = await connection.query(`SELECT COUNT(*) as cnt FROM tb_board_roles WHERE org_code = 'taiton'`);
+      if (existingRoles[0]?.cnt === 0) {
+        await connection.query(`
+          INSERT INTO tb_board_roles (org_code, role, label, status) VALUES
+          ('taiton', 'organization_admin', 'Organization Admin', 'active'),
+          ('taiton', 'super_admin', 'Super Admin', 'active'),
+          ('taiton', 'manager', 'Manager', 'active'),
+          ('taiton', 'super_employee', 'Super Employee', 'active'),
+          ('taiton', 'employee', 'Employee', 'active'),
+          ('taiton', 'viewer', 'Viewer', 'active')
+        `);
+      }
+    } catch (e) { }
 
     try { await connection.query(`ALTER TABLE tb_board_roles ADD COLUMN description varchar(255) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_board_roles ADD COLUMN priority int(11) DEFAULT 1`); } catch (e) { }
@@ -520,6 +522,7 @@ async function ensureSchema() {
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN page_name varchar(150) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN image_1 varchar(500) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN image_2 varchar(500) DEFAULT NULL`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_catalogs ADD COLUMN orientation varchar(20) NOT NULL DEFAULT 'portrait'`); } catch (e) { }
 
     await connection.query(`
       CREATE TABLE IF NOT EXISTS tb_web_analytics (
@@ -802,6 +805,117 @@ async function ensureSchema() {
         }
       } catch (prodVidErr) {
         console.warn('[Database] prodPool tb_web_videos ensure warning:', prodVidErr.message);
+      }
+
+      // Ensure tb_web_notifications table exists & route/nav entry is configured
+      try {
+        await connection.query(`
+          CREATE TABLE IF NOT EXISTS tb_web_notifications (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            org_code varchar(50) NOT NULL DEFAULT 'taiton',
+            title varchar(255) NOT NULL,
+            description text DEFAULT NULL,
+            link varchar(1000) DEFAULT NULL,
+            image_url varchar(1000) DEFAULT NULL,
+            view enum('view','hide') NOT NULL DEFAULT 'view',
+            status varchar(50) NOT NULL DEFAULT 'draft',
+            sort_order int(11) NOT NULL DEFAULT 0,
+            content_version int(11) NOT NULL DEFAULT 1,
+            created_by bigint(20) unsigned DEFAULT 0,
+            created_by_name varchar(160) DEFAULT NULL,
+            created_at timestamp NOT NULL DEFAULT current_timestamp(),
+            updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+            PRIMARY KEY (id),
+            KEY ix_web_notif_org_status (org_code, status)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
+        const [notifCols] = await connection.query('SHOW COLUMNS FROM `tb_web_notifications`');
+        const notifColSet = new Set((notifCols || []).map((r) => String(r.Field || '').toLowerCase()));
+        for (const [colName, colDef] of [
+          ['org_code', "varchar(50) NOT NULL DEFAULT 'taiton'"],
+          ['title', 'varchar(255) NOT NULL'],
+          ['description', 'text DEFAULT NULL'],
+          ['link', 'varchar(1000) DEFAULT NULL'],
+          ['image_url', 'varchar(1000) DEFAULT NULL'],
+          ['view', "enum('view','hide') NOT NULL DEFAULT 'view'"],
+          ['status', "varchar(50) NOT NULL DEFAULT 'draft'"],
+          ['sort_order', 'int(11) NOT NULL DEFAULT 0'],
+          ['content_version', 'int(11) NOT NULL DEFAULT 1'],
+          ['created_by', 'bigint(20) unsigned DEFAULT 0'],
+          ['created_by_name', 'varchar(160) DEFAULT NULL'],
+          ['created_at', 'timestamp NOT NULL DEFAULT current_timestamp()'],
+          ['updated_at', 'timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()'],
+        ]) {
+          if (!notifColSet.has(colName.toLowerCase())) {
+            await connection.query(`ALTER TABLE \`tb_web_notifications\` ADD COLUMN \`${colName}\` ${colDef}`);
+          }
+        }
+
+        const [bellIconRows] = await connection.query(`SELECT id FROM tb_config_icons WHERE LOWER(code) = 'bell' LIMIT 1`);
+        let bellIconId = bellIconRows.length > 0 ? bellIconRows[0].id : null;
+        if (!bellIconId) {
+          const [insIcon] = await connection.query(`INSERT INTO tb_config_icons (label, code, status) VALUES ('Notifications', 'Bell', 'active')`);
+          bellIconId = insIcon.insertId;
+        }
+
+        const [notifRouteRows] = await connection.query(`SELECT id FROM tb_config_routes WHERE route = '/app/web-notifications' LIMIT 1`);
+        if (notifRouteRows.length === 0) {
+          await connection.query(
+            `INSERT INTO tb_config_routes (type, page, route, status) VALUES ('cpanel', 'Web Notifications', '/app/web-notifications', 'active')`
+          );
+        }
+      } catch (notifErr) {
+        console.warn('[Database] Web Notifications route/nav ensure warning:', notifErr.message);
+      }
+
+      // Ensure tb_web_notifications exists in prodPool
+      try {
+        if (prodPool) {
+          await prodPool.query(`
+            CREATE TABLE IF NOT EXISTS tb_web_notifications (
+              id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+              org_code varchar(50) NOT NULL DEFAULT 'taiton',
+              title varchar(255) NOT NULL,
+              description text DEFAULT NULL,
+              link varchar(1000) DEFAULT NULL,
+              image_url varchar(1000) DEFAULT NULL,
+              view enum('view','hide') NOT NULL DEFAULT 'view',
+              status varchar(50) NOT NULL DEFAULT 'live',
+              sort_order int(11) NOT NULL DEFAULT 0,
+              content_version int(11) NOT NULL DEFAULT 1,
+              created_by bigint(20) unsigned DEFAULT 0,
+              created_by_name varchar(160) DEFAULT NULL,
+              created_at timestamp NOT NULL DEFAULT current_timestamp(),
+              updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+              PRIMARY KEY (id),
+              KEY ix_web_notif_org_status (org_code, status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+          `);
+          const [prodNotifCols] = await prodPool.query('SHOW COLUMNS FROM `tb_web_notifications`');
+          const prodNotifSet = new Set((prodNotifCols || []).map((r) => String(r.Field || '').toLowerCase()));
+          for (const [colName, colDef] of [
+            ['org_code', "varchar(50) NOT NULL DEFAULT 'taiton'"],
+            ['title', 'varchar(255) NOT NULL'],
+            ['description', 'text DEFAULT NULL'],
+            ['link', 'varchar(1000) DEFAULT NULL'],
+            ['image_url', 'varchar(1000) DEFAULT NULL'],
+            ['view', "enum('view','hide') NOT NULL DEFAULT 'view'"],
+            ['status', "varchar(50) NOT NULL DEFAULT 'live'"],
+            ['sort_order', 'int(11) NOT NULL DEFAULT 0'],
+            ['content_version', 'int(11) NOT NULL DEFAULT 1'],
+            ['created_by', 'bigint(20) unsigned DEFAULT 0'],
+            ['created_by_name', 'varchar(160) DEFAULT NULL'],
+            ['created_at', 'timestamp NOT NULL DEFAULT current_timestamp()'],
+            ['updated_at', 'timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()'],
+          ]) {
+            if (!prodNotifSet.has(colName.toLowerCase())) {
+              await prodPool.query(`ALTER TABLE \`tb_web_notifications\` ADD COLUMN \`${colName}\` ${colDef}`);
+            }
+          }
+          try { await prodPool.query(`ALTER TABLE tb_web_catalogs ADD COLUMN orientation varchar(20) NOT NULL DEFAULT 'portrait'`); } catch (_) {}
+        }
+      } catch (prodNotifErr) {
+        console.warn('[Database] prodPool tb_web_notifications ensure warning:', prodNotifErr.message);
       }
 
       // Ensure nav item 73 is labeled 'UI Layouts'

@@ -22,6 +22,8 @@ const spacesRoutes = require('./spaces.routes');
 const spacesController = require('../controllers/spaces.controller');
 const videosRoutes = require('./videos.routes');
 const videosController = require('../controllers/videos.controller');
+const webNotificationsRoutes = require('./webNotifications.routes');
+const webNotificationsController = require('../controllers/webNotifications.controller');
 const uiLayoutRoutes = require('./uiLayout.routes');
 const uiLayoutController = require('../controllers/uiLayout.controller');
 
@@ -30,6 +32,7 @@ router.use('/', authRoutes);
 router.use('/', customerRoutes);
 router.get('/public/spaces', (req, res) => spacesController.getPublicSpaces(req, res));
 router.get('/public/videos', (req, res) => videosController.getPublicVideos(req, res));
+router.get('/public/web-notifications', (req, res) => webNotificationsController.getPublicNotifications(req, res));
 router.get('/public/ui-layouts/page/:pageSlug', (req, res) => uiLayoutController.getPublishedPageConfig(req, res));
 router.get('/public/ui-layouts/page', (req, res) => uiLayoutController.getPublishedPageConfig(req, res));
 
@@ -43,6 +46,7 @@ router.use('/', productRoutes);
 router.use('/', contentRoutes);
 router.use('/', spacesRoutes);
 router.use('/', videosRoutes);
+router.use('/', webNotificationsRoutes);
 router.use('/', uiLayoutRoutes);
 router.use('/', orgRoutes);
 router.use('/', supportRoutes);
