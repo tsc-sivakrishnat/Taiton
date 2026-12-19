@@ -14,7 +14,7 @@ const PRODUCT_QUERIES = {
     FROM tb_pdt_products p
     LEFT JOIN tb_pdt_categories c ON p.parent_id = c.id
     LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id
-    WHERE (LOWER(p.org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(p.org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) AND p.status != 'deleted'
+    WHERE (LOWER(p.org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(p.org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) AND LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     ORDER BY p.id DESC
   `,
 

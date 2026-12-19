@@ -624,7 +624,7 @@ class ContentController {
       }
 
       if (type === 'product') {
-        let sql = `SELECT p.id, p.sort_order, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, p.created_at, p.updated_at, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE LOWER(p.status) != 'deleted'`;
+        let sql = `SELECT p.id, p.sort_order, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.colours, p.url_slug, p.status, p.created_at, p.updated_at, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived')`;
         const params = [];
         if (orgCode) {
           sql += ` AND LOWER(p.org_code) = LOWER(?)`;
@@ -650,7 +650,7 @@ class ContentController {
         sql += ` ORDER BY p.sort_order ASC, p.id ASC LIMIT ${limit} OFFSET ${offset}`;
         const [rows] = await pool.execute(sql, params);
 
-        let countSql = `SELECT COUNT(*) as total FROM tb_pdt_products p WHERE LOWER(p.status) != 'deleted'`;
+        let countSql = `SELECT COUNT(*) as total FROM tb_pdt_products p WHERE LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived')`;
         const countParams = [];
         if (orgCode) {
           countSql += ` AND LOWER(p.org_code) = LOWER(?)`;
