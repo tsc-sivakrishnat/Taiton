@@ -454,7 +454,7 @@ class ContentController {
           else if (cleanType === 'sc' || cleanType === 'subcategory' || cleanType === 'subcategories') catTypeParam = 'sc';
           else if (cleanType === 's2c' || cleanType === 'subsubcategory' || cleanType === 'subsubcategories') catTypeParam = 's2c';
         }
-        let sql = `SELECT c.id, c.sort_order, c.org_code, c.type, c.parent_id, c.category, c.description, c.img, c.banner_img, c.catalog_id, c.url_slug, c.status, c.view, c.created_at, c.updated_at, p.category AS parent_category_name, p.parent_id AS parent_parent_id FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(c.status) != 'deleted'`;
+        let sql = `SELECT c.id, c.sort_order, c.org_code, c.type, c.parent_id, c.category, c.description, c.img, c.banner_img, c.catalog_id, c.url_slug, c.status, c.view, c.created_at, c.updated_at, p.category AS parent_category_name, p.parent_id AS parent_parent_id FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(TRIM(COALESCE(c.status, ''))) NOT IN ('deleted', 'inactive', 'archived')`;
         const params = [];
 
         if (orgCode) {
@@ -489,7 +489,7 @@ class ContentController {
         sql += ` ORDER BY c.sort_order ASC, c.id ASC LIMIT ${limit} OFFSET ${offset}`;
         const [rows] = await pool.execute(sql, params);
 
-        let countSql = `SELECT COUNT(*) as total FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(c.status) != 'deleted'`;
+        let countSql = `SELECT COUNT(*) as total FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(TRIM(COALESCE(c.status, ''))) NOT IN ('deleted', 'inactive', 'archived')`;
         const countParams = [];
 
         if (orgCode) {
@@ -576,7 +576,7 @@ class ContentController {
       }
 
       if (type === 'subcategory') {
-        let sql = `SELECT c.id, c.sort_order, c.org_code, c.type, c.parent_id, c.category AS sub_category, c.description, c.img, c.status, c.view, c.created_at, c.updated_at, p.category AS parent_category FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(c.status) != 'deleted' AND (c.type = 'sub category' OR c.parent_id != 0)`;
+        let sql = `SELECT c.id, c.sort_order, c.org_code, c.type, c.parent_id, c.category AS sub_category, c.description, c.img, c.status, c.view, c.created_at, c.updated_at, p.category AS parent_category FROM tb_pdt_categories c LEFT JOIN tb_pdt_categories p ON c.parent_id = p.id WHERE LOWER(TRIM(COALESCE(c.status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (c.type = 'sub category' OR c.parent_id != 0)`;
         const params = [];
         if (orgCode) {
           sql += ` AND LOWER(c.org_code) = LOWER(?)`;
@@ -683,7 +683,7 @@ class ContentController {
               `SELECT pdt_id, var_code, name, colour, primary_img, imgs, sort_order, id
                FROM tb_pdt_variants
                WHERE pdt_id IN (${productIds.map(() => '?').join(',')})
-                 AND LOWER(status) != 'deleted'
+                 AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')
                ORDER BY sort_order ASC, id ASC`,
               productIds
             );
@@ -768,7 +768,7 @@ class ContentController {
       }
 
       if (type === 'variant') {
-        let sql = `SELECT v.id, v.sort_order, v.org_code, v.pdt_id, v.var_code, v.name, v.colour, v.price, v.discount, v.discount_type, v.sku, v.primary_img, v.imgs, v.url_slug, v.status, v.created_at, v.updated_at FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(v.status) != 'deleted'`;
+        let sql = `SELECT v.id, v.sort_order, v.org_code, v.pdt_id, v.var_code, v.name, v.colour, v.price, v.discount, v.discount_type, v.sku, v.primary_img, v.imgs, v.url_slug, v.status, v.created_at, v.updated_at FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(TRIM(COALESCE(v.status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (p.id IS NULL OR LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived'))`;
         const params = [];
         if (orgCode) {
           sql += ` AND (LOWER(v.org_code) = LOWER(?) OR (v.org_code IS NULL AND LOWER(p.org_code) = LOWER(?)))`;
@@ -794,7 +794,7 @@ class ContentController {
         sql += ` ORDER BY v.sort_order ASC, v.id ASC LIMIT ${limit} OFFSET ${offset}`;
         const [rows] = await pool.execute(sql, params);
 
-        let countSql = `SELECT COUNT(*) as total FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(v.status) != 'deleted'`;
+        let countSql = `SELECT COUNT(*) as total FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(TRIM(COALESCE(v.status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (p.id IS NULL OR LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived'))`;
         const countParams = [];
         if (orgCode) {
           countSql += ` AND (LOWER(v.org_code) = LOWER(?) OR (v.org_code IS NULL AND LOWER(p.org_code) = LOWER(?)))`;
@@ -1569,7 +1569,7 @@ class ContentController {
         if (!Array.isArray(parsedVariants) || parsedVariants.length === 0) {
           try {
             const [tbVars] = await pool.execute(
-              `SELECT var_code, name, colour, primary_img, imgs FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(status) != 'deleted' ORDER BY sort_order ASC, id ASC`,
+              `SELECT var_code, name, colour, primary_img, imgs FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY sort_order ASC, id ASC`,
               [r.id]
             );
             parsedVariants = tbVars.map((v) => ({
