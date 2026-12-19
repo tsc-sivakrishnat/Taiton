@@ -5,7 +5,7 @@
 const CONTENT_QUERIES = {
   // Blogs
   GET_ALL_BLOGS: `
-    SELECT b.id, b.org_code, b.highlighter, b.title, b.description, b.written_by, b.status, b.created_at, b.updated_at,
+    SELECT b.id, b.org_code, b.highlighter, b.title, b.description, b.written_by, b.status, b.view, b.created_at, b.updated_at,
            c.primary_image, c.post_content
     FROM tb_web_blogs b
     LEFT JOIN tb_web_blog_content c ON b.id = c.blog_id
@@ -38,7 +38,7 @@ const CONTENT_QUERIES = {
 
   // Careers
   GET_ALL_CAREERS: `
-    SELECT id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, created_at, updated_at
+    SELECT id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, view, created_at, updated_at
     FROM tb_web_careers
     WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'archived'
     ORDER BY id DESC

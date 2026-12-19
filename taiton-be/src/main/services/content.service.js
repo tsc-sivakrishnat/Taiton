@@ -2,8 +2,25 @@ const { pool } = require('../../resources/connection');
 const CONTENT_QUERIES = require('../queries/content.queries');
 
 class ContentService {
+  async ensureBlogColumns() {
+    if (this._blogColsReady) return;
+    let allOk = true;
+    try {
+      const [existingCols] = await pool.query('SHOW COLUMNS FROM `tb_web_blogs`');
+      const existingSet = new Set((existingCols || []).map((r) => String(r.Field || '').toLowerCase()));
+      if (!existingSet.has('view')) {
+        await pool.query("ALTER TABLE `tb_web_blogs` ADD COLUMN `view` VARCHAR(20) NOT NULL DEFAULT 'view'");
+      }
+    } catch (e) {
+      allOk = false;
+      console.warn('[ContentService.ensureBlogColumns] warning:', e.message);
+    }
+    if (allOk) this._blogColsReady = true;
+  }
+
   // Blogs
   async getBlogs(orgCode) {
+    await this.ensureBlogColumns();
     const cleanOrg = orgCode ?? null;
     const [rows] = await pool.execute(CONTENT_QUERIES.GET_ALL_BLOGS, [cleanOrg, cleanOrg || '', cleanOrg]);
     return rows.map((r) => {
@@ -22,12 +39,14 @@ class ContentService {
   }
 
   async getBlogById(id, orgCode) {
+    await this.ensureBlogColumns();
     const cleanOrg = orgCode ?? null;
     const [rows] = await pool.execute(CONTENT_QUERIES.GET_BLOG_BY_ID, [id, cleanOrg, cleanOrg]);
     return rows.length > 0 ? rows[0] : null;
   }
 
   async createBlog(orgCode, data) {
+    await this.ensureBlogColumns();
     const cleanOrg = orgCode ?? null;
     const connection = await pool.getConnection();
     try {
@@ -92,6 +111,7 @@ class ContentService {
       ['experience', 'VARCHAR(160) NULL'],
       ['qualification', 'VARCHAR(255) NULL'],
       ['salary_range', 'VARCHAR(160) NULL'],
+      ['view', "VARCHAR(20) NOT NULL DEFAULT 'view'"],
     ];
     let allOk = true;
     try {

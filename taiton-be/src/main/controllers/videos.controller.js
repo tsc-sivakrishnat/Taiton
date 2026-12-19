@@ -341,14 +341,14 @@ class VideosController {
 
       const finalStatus = isDeactivating
         ? requestedStatus
-        : await evaluateApprovalRuleAndStatus({
-            orgCode,
-            type: 'video',
-            title: nextTitle,
-            insertId: Number(id),
-            tableName: 'tb_web_videos',
-            req,
-          });
+        : (requestedStatus === 'draft'
+            ? 'draft'
+            : await evaluateVideoApprovalRule({
+                orgCode,
+                title: nextTitle,
+                insertId: Number(id),
+                req,
+              }));
 
       const userName = await getUserFullName(req);
       const userInfo = {

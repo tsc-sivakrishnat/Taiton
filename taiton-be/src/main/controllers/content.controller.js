@@ -361,7 +361,7 @@ class ContentController {
           title: r.title,
           summary: r.description || r.title,
           status: r.status,
-          view: 'view',
+          view: r.view || 'view',
           payload: {
             blog_id: `blog-${r.id}`,
             highlighter: r.highlighter,
@@ -373,6 +373,7 @@ class ContentController {
             primary_image: r.primary_image,
             post_content: r.post_content,
             status: r.status,
+            view: r.view || 'view',
             ...r,
           },
           createdBy: r.written_by || currentUser || 'Admin',
@@ -392,7 +393,7 @@ class ContentController {
           title: r.title,
           summary: r.description || r.title,
           status: r.status,
-          view: 'view',
+          view: r.view || 'view',
           payload: {
             job_id: `job-${r.id}`,
             department: r.department,
@@ -405,6 +406,7 @@ class ContentController {
             requirements: r.requirements,
             apply_link: r.apply_link,
             status: r.status,
+            view: r.view || 'view',
             ...r,
           },
           createdBy: r.created_by_name || r.createdBy || r.maker || currentUser || 'User',
@@ -1192,6 +1194,7 @@ class ContentController {
           title: blog.title,
           summary: blog.description || blog.title,
           status: blog.status,
+          view: blog.view || 'view',
           payload,
           createdBy: blog.written_by || currentUser || 'Admin',
           created_by_name: blog.written_by || currentUser || 'Admin',
@@ -1265,6 +1268,7 @@ class ContentController {
           title: r.title,
           summary: r.description || r.title,
           status: r.status,
+          view: r.view || 'view',
           payload,
           createdBy: r.created_by_name || r.createdBy || currentUser || 'Admin',
           created_by_name: r.created_by_name || r.createdBy || currentUser || 'Admin',
@@ -1323,6 +1327,7 @@ class ContentController {
           title: r.name,
           summary: r.summary || r.category || r.name,
           status: r.status,
+          view: r.view || 'view',
           payload,
           createdBy: r.created_by_name || r.createdBy || currentUser || 'Admin',
           created_by_name: r.created_by_name || r.createdBy || currentUser || 'Admin',
@@ -2241,43 +2246,54 @@ class ContentController {
         : calculatedStatus;
 
       if (cleanType === 'blogs' || cleanType === 'blog') {
+        await contentService.ensureBlogColumns();
         let oldVal = null;
         try {
           const [oldRows] = await pool.execute(`SELECT * FROM tb_web_blogs WHERE id = ?`, [id]);
           if (oldRows.length > 0) oldVal = oldRows[0];
         } catch (e) { }
 
-        await pool.execute(
-          `UPDATE tb_web_blogs SET title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [title, payload?.blog_description || payload?.description || summary || payload?.seo_meta_description || null, payload?.author_name || null, payload?.blog_category || payload?.highlighter || payload?.sub_category || null, status, id]
-        );
+        const rawView = req.body?.view ?? payload?.view;
+        const nextView = rawView === 'hide' ? 'hide' : (rawView === 'view' ? 'view' : (oldVal?.view || 'view'));
 
-        const fullPayloadJson = typeof payload === 'object' ? JSON.stringify(payload) : (payload?.blog_content || payload?.post_content || null);
-        await pool.execute(
-          `INSERT INTO tb_web_blog_content (blog_id, primary_image, post_content) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE primary_image=VALUES(primary_image), post_content=VALUES(post_content)`,
-          [id, payload?.featured_image || payload?.main_image || payload?.primary_image || null, fullPayloadJson]
-        );
-
-        try {
-          const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || summary || title;
-          const focusKw = payload?.focus_keyword || null;
-          const secKw = payload?.secondary_keywords || null;
-          const imgUrl = payload?.featured_image || payload?.primary_image || null;
-          const imgAlt = payload?.image_alt_text || null;
-          const relPdts = payload?.related_products || null;
-          const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
-
-          const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
-          const routeId = rRows[0]?.id || 1;
-
+        if (req.body?.toggle_view === true) {
           await pool.execute(
-            `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-             ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
-            [orgCode, routeId, `blog-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag]
+            `UPDATE tb_web_blogs SET status = ?, view = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [status, nextView, id]
           );
-        } catch (seoErr) { }
+        } else {
+          await pool.execute(
+            `UPDATE tb_web_blogs SET title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, view = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [title, payload?.blog_description || payload?.description || summary || payload?.seo_meta_description || null, payload?.author_name || null, payload?.blog_category || payload?.highlighter || payload?.sub_category || null, status, nextView, id]
+          );
+
+          const fullPayloadJson = typeof payload === 'object' ? JSON.stringify(payload) : (payload?.blog_content || payload?.post_content || null);
+          await pool.execute(
+            `INSERT INTO tb_web_blog_content (blog_id, primary_image, post_content) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE primary_image=VALUES(primary_image), post_content=VALUES(post_content)`,
+            [id, payload?.featured_image || payload?.main_image || payload?.primary_image || null, fullPayloadJson]
+          );
+
+          try {
+            const seoTitle = payload?.seo_meta_title || title;
+            const seoDesc = payload?.seo_meta_description || summary || title;
+            const focusKw = payload?.focus_keyword || null;
+            const secKw = payload?.secondary_keywords || null;
+            const imgUrl = payload?.featured_image || payload?.primary_image || null;
+            const imgAlt = payload?.image_alt_text || null;
+            const relPdts = payload?.related_products || null;
+            const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
+
+            const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+            const routeId = rRows[0]?.id || 1;
+
+            await pool.execute(
+              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
+              [orgCode, routeId, `blog-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag]
+            );
+          } catch (seoErr) { }
+        }
 
         await logAudit({
           orgCode,
@@ -2285,9 +2301,11 @@ class ContentController {
           recordId: id,
           action: 'update',
           maker: currentUser,
-          message: `Updated blog ID #${id} "${title}"`,
+          message: req.body?.toggle_view === true
+            ? `Toggled blog ID #${id} visibility to '${nextView}'`
+            : `Updated blog ID #${id} "${title}"`,
           oldVal,
-          newVal: payload,
+          newVal: req.body?.toggle_view === true ? { view: nextView, status } : payload,
         });
 
       } else if (cleanType === 'careers' || cleanType === 'career') {
@@ -2297,68 +2315,81 @@ class ContentController {
           const [oldRows] = await pool.execute(`SELECT * FROM tb_web_careers WHERE id = ?`, [id]);
           if (oldRows.length > 0) oldVal = oldRows[0];
         } catch (e) { }
-        const careerDescription = payload?.description !== undefined
-          ? (payload.description || null)
-          : (oldVal?.description ?? summary ?? null);
-        const careerRequirements = payload?.requirements !== undefined
-          ? (Array.isArray(payload.requirements) ? JSON.stringify(payload.requirements) : (payload.requirements || null))
-          : (oldVal?.requirements ?? null);
-        const careerApplyLink = payload?.apply_email || payload?.apply_link || oldVal?.apply_link || null;
+        const rawView = req.body?.view ?? payload?.view;
+        const nextView = rawView === 'hide' ? 'hide' : (rawView === 'view' ? 'view' : (oldVal?.view || 'view'));
 
-        await pool.execute(
-          `UPDATE tb_web_careers
-           SET title = ?, department = ?, location = ?, employment_type = ?, experience = ?, qualification = ?, salary_range = ?, description = ?, requirements = ?, apply_link = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-           WHERE id = ?`,
-          [
-            title,
-            payload?.department || null,
-            payload?.location || null,
-            payload?.employment_type || null,
-            payload?.experience || null,
-            payload?.qualification || null,
-            payload?.salary_range || null,
-            careerDescription,
-            careerRequirements,
-            careerApplyLink,
-            status,
-            id,
-          ]
-        );
+        if (req.body?.toggle_view === true) {
+          await pool.execute(
+            `UPDATE tb_web_careers
+             SET status = ?, view = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [status, nextView, id]
+          );
+        } else {
+          const careerDescription = payload?.description !== undefined
+            ? (payload.description || null)
+            : (oldVal?.description ?? summary ?? null);
+          const careerRequirements = payload?.requirements !== undefined
+            ? (Array.isArray(payload.requirements) ? JSON.stringify(payload.requirements) : (payload.requirements || null))
+            : (oldVal?.requirements ?? null);
+          const careerApplyLink = payload?.apply_email || payload?.apply_link || oldVal?.apply_link || null;
 
-        if (payload?.seo_meta_title !== undefined || payload?.seo_meta_description !== undefined) {
-          try {
-            const seoTitle = payload?.seo_meta_title || title;
-            const seoDesc = payload?.seo_meta_description || '';
-            const focusKw = payload?.focus_keyword || null;
-            const secKw = payload?.secondary_keywords || null;
-            const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
-            const canonicalUrl = payload?.canonical_url || null;
-            const ogTitle = payload?.og_title || seoTitle;
-            const ogDesc = payload?.og_description || seoDesc;
-            const ogImage = payload?.og_image || null;
+          await pool.execute(
+            `UPDATE tb_web_careers
+             SET title = ?, department = ?, location = ?, employment_type = ?, experience = ?, qualification = ?, salary_range = ?, description = ?, requirements = ?, apply_link = ?, status = ?, view = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [
+              title,
+              payload?.department || null,
+              payload?.location || null,
+              payload?.employment_type || null,
+              payload?.experience || null,
+              payload?.qualification || null,
+              payload?.salary_range || null,
+              careerDescription,
+              careerRequirements,
+              careerApplyLink,
+              status,
+              nextView,
+              id,
+            ]
+          );
 
-            const [existingSeo] = await pool.execute(
-              `SELECT id FROM tb_web_seo WHERE route_ext = ? ORDER BY id DESC LIMIT 1`,
-              [`career-${id}`]
-            );
-            if (existingSeo.length > 0) {
-              await pool.execute(
-                `UPDATE tb_web_seo
-                 SET title = ?, description = ?, focus_keywords = ?, keywords = ?, robot = ?, canonical_url = ?, og_title = ?, og_description = ?, img = COALESCE(?, img), updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?`,
-                [seoTitle, seoDesc, focusKw, secKw, robotTag, canonicalUrl, ogTitle, ogDesc, ogImage, existingSeo[0].id]
+          if (payload?.seo_meta_title !== undefined || payload?.seo_meta_description !== undefined) {
+            try {
+              const seoTitle = payload?.seo_meta_title || title;
+              const seoDesc = payload?.seo_meta_description || '';
+              const focusKw = payload?.focus_keyword || null;
+              const secKw = payload?.secondary_keywords || null;
+              const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
+              const canonicalUrl = payload?.canonical_url || null;
+              const ogTitle = payload?.og_title || seoTitle;
+              const ogDesc = payload?.og_description || seoDesc;
+              const ogImage = payload?.og_image || null;
+
+              const [existingSeo] = await pool.execute(
+                `SELECT id FROM tb_web_seo WHERE route_ext = ? ORDER BY id DESC LIMIT 1`,
+                [`career-${id}`]
               );
-            } else {
-              const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
-              const routeId = rRows[0]?.id || 1;
-              await pool.execute(
-                `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, robot, canonical_url, og_title, og_description, img, status, content_version)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
-                [oldVal?.org_code || orgCode, routeId, `career-${id}`, seoTitle, seoDesc, focusKw, secKw, robotTag, canonicalUrl, ogTitle, ogDesc, ogImage]
-              );
+              if (existingSeo.length > 0) {
+                await pool.execute(
+                  `UPDATE tb_web_seo
+                   SET title = ?, description = ?, focus_keywords = ?, keywords = ?, robot = ?, canonical_url = ?, og_title = ?, og_description = ?, img = COALESCE(?, img), updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?`,
+                  [seoTitle, seoDesc, focusKw, secKw, robotTag, canonicalUrl, ogTitle, ogDesc, ogImage, existingSeo[0].id]
+                );
+              } else {
+                const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+                const routeId = rRows[0]?.id || 1;
+                await pool.execute(
+                  `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, robot, canonical_url, og_title, og_description, img, status, content_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)`,
+                  [oldVal?.org_code || orgCode, routeId, `career-${id}`, seoTitle, seoDesc, focusKw, secKw, robotTag, canonicalUrl, ogTitle, ogDesc, ogImage]
+                );
+              }
+            } catch (seoErr) {
+              console.error('[ContentController.updateContent] Warning - tb_web_seo update failed for career:', seoErr.message);
             }
-          } catch (seoErr) {
-            console.error('[ContentController.updateContent] Warning - tb_web_seo update failed for career:', seoErr.message);
           }
         }
 
@@ -2368,9 +2399,11 @@ class ContentController {
           recordId: id,
           action: 'update',
           maker: currentUser,
-          message: `Updated career ID #${id} "${title}"`,
+          message: req.body?.toggle_view === true
+            ? `Toggled career ID #${id} visibility to '${nextView}'`
+            : `Updated career ID #${id} "${title}"`,
           oldVal,
-          newVal: payload,
+          newVal: req.body?.toggle_view === true ? { view: nextView, status } : payload,
         });
 
       } else if (cleanType === 'catalogs' || cleanType === 'catalog') {

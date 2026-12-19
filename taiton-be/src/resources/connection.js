@@ -133,6 +133,7 @@ async function ensureSchema() {
         description varchar(500) DEFAULT NULL,
         written_by varchar(160) DEFAULT NULL,
         status enum('draft','pending_approval','approved','live','archived') NOT NULL DEFAULT 'draft',
+        view varchar(20) NOT NULL DEFAULT 'view',
         content_version int(11) NOT NULL DEFAULT 1,
         created_at timestamp NOT NULL DEFAULT current_timestamp(),
         updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -170,6 +171,7 @@ async function ensureSchema() {
         requirements longtext DEFAULT NULL,
         apply_link varchar(500) DEFAULT NULL,
         status enum('draft','pending_approval','approved','live','archived') NOT NULL DEFAULT 'draft',
+        view varchar(20) NOT NULL DEFAULT 'view',
         content_version int(11) NOT NULL DEFAULT 1,
         created_at timestamp NOT NULL DEFAULT current_timestamp(),
         updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -368,7 +370,9 @@ async function ensureSchema() {
     try { await connection.query(`ALTER TABLE tb_pdt_products MODIFY COLUMN status ENUM('draft','pending_seo','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_pdt_variants MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_blogs MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_blogs ADD COLUMN view varchar(20) NOT NULL DEFAULT 'view'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_careers MODIFY COLUMN status ENUM('draft','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`); } catch (e) { }
+    try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN view varchar(20) NOT NULL DEFAULT 'view'`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN experience varchar(160) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN qualification varchar(255) DEFAULT NULL`); } catch (e) { }
     try { await connection.query(`ALTER TABLE tb_web_careers ADD COLUMN salary_range varchar(160) DEFAULT NULL`); } catch (e) { }

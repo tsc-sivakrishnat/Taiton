@@ -54,6 +54,56 @@ class ReleaseSyncService {
     }
   }
 
+  async ensureProdTableKeys() {
+    if (this._prodKeysReady === true || !prodPool) return true;
+    const specs = [
+      ['tb_ui_components', 'synced_at DESC'],
+      ['tb_ui_templates', 'synced_at DESC'],
+      ['tb_ui_page_components', "(status = 'live') DESC, synced_at DESC"],
+      ['tb_ui_component_content', "synced_at DESC, (status = 'live') DESC"],
+      ['tb_ui_themes', 'id DESC'],
+      ['tb_web_blogs', 'synced_at DESC'],
+      ['tb_web_blog_content', 'synced_at DESC'],
+      ['tb_web_careers', 'synced_at DESC'],
+      ['tb_web_catalogs', 'synced_at DESC'],
+      ['tb_web_cart', 'id DESC'],
+      ['tb_web_customers', 'id DESC'],
+      ['tb_web_feed', 'id DESC'],
+      ['tb_web_order_items', 'id DESC'],
+      ['tb_web_orders', 'id DESC'],
+      ['tb_web_response_attachments', 'id DESC'],
+      ['tb_web_responses', 'id DESC'],
+      ['tb_web_seo', 'id DESC'],
+      ['tb_web_sync_log', 'id DESC'],
+      ['tb_web_uploads', 'id DESC'],
+      ['tb_web_wishlist', 'id DESC'],
+    ];
+    try {
+      for (const [tableName, orderExpr] of specs) {
+        try {
+          const [idx] = await prodPool.query(`SHOW INDEX FROM \`${tableName}\``);
+          if (Array.isArray(idx) && idx.some((i) => i.Key_name === 'PRIMARY')) continue;
+          const tmp = `__dedup_${tableName}`;
+          await prodPool.query(`DROP TABLE IF EXISTS \`${tmp}\``);
+          await prodPool.query(`CREATE TABLE \`${tmp}\` LIKE \`${tableName}\``);
+          await prodPool.query(`ALTER TABLE \`${tmp}\` ADD PRIMARY KEY (id)`);
+          await prodPool.query(`INSERT IGNORE INTO \`${tmp}\` SELECT * FROM \`${tableName}\` ORDER BY ${orderExpr}`);
+          await prodPool.query(`TRUNCATE TABLE \`${tableName}\``);
+          await prodPool.query(`ALTER TABLE \`${tableName}\` MODIFY COLUMN id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT, ADD PRIMARY KEY (id)`);
+          await prodPool.query(`INSERT INTO \`${tableName}\` SELECT * FROM \`${tmp}\``);
+          await prodPool.query(`DROP TABLE \`${tmp}\``);
+        } catch (tErr) {
+          console.warn(`[ReleaseSyncService.ensureProdTableKeys] ${tableName}:`, tErr.message);
+        }
+      }
+      this._prodKeysReady = true;
+      return true;
+    } catch (e) {
+      console.warn('[ReleaseSyncService.ensureProdTableKeys] Warning:', e.message);
+      return false;
+    }
+  }
+
   async ensureProdSettingsTable() {
     try {
       await prodPool.query(`
@@ -135,6 +185,23 @@ class ReleaseSyncService {
     }
   }
 
+  async ensureProdBlogsColumns() {
+    if (this._prodBlogColsReady === true) return true;
+    try {
+      const [existingCols] = await prodPool.query('SHOW COLUMNS FROM `tb_web_blogs`');
+      const existingSet = new Set((existingCols || []).map((r) => String(r.Field || '').toLowerCase()));
+      if (!existingSet.has('view')) {
+        await prodPool.query("ALTER TABLE `tb_web_blogs` ADD COLUMN `view` VARCHAR(20) NOT NULL DEFAULT 'view'");
+      }
+      this._prodBlogColsReady = true;
+      return true;
+    } catch (e) {
+      console.warn('[ReleaseSyncService] Could not add view column to web_schema.tb_web_blogs:', e.message);
+      this._prodBlogColsReady = false;
+      return false;
+    }
+  }
+
   async ensureProdCareersColumns() {
     if (this._prodCareerColsReady === true) return true;
     try {
@@ -142,6 +209,7 @@ class ReleaseSyncService {
         ['experience', 'VARCHAR(160) NULL'],
         ['qualification', 'VARCHAR(255) NULL'],
         ['salary_range', 'VARCHAR(160) NULL'],
+        ['view', "VARCHAR(20) NOT NULL DEFAULT 'view'"],
         ['created_at', 'TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP'],
       ];
       const [existingCols] = await prodPool.query('SHOW COLUMNS FROM `tb_web_careers`');
@@ -964,6 +1032,7 @@ class ReleaseSyncService {
   // Upsert a record safely and idempotently into web_schema
   async upsertToProduction(type, tableName, row, orgCode) {
     try {
+      await this.ensureProdTableKeys();
       try {
         await prodPool.query('SET FOREIGN_KEY_CHECKS = 0');
       } catch (e) { }
@@ -1223,23 +1292,42 @@ class ReleaseSyncService {
           console.warn('[ReleaseSyncService] Commons color product propagation warning:', propErr.message);
         }
       } else if (tableName === 'tb_web_blogs') {
+        const hasBlogView = await this.ensureProdBlogsColumns();
         const blogDesc = row.description !== undefined && row.description !== null
           ? String(row.description).slice(0, 500)
           : null;
-        await prodPool.query(
-          `INSERT INTO tb_web_blogs (id, org_code, highlighter, title, description, written_by, status, content_version, created_at, synced_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-           ON DUPLICATE KEY UPDATE 
-             org_code = VALUES(org_code),
-             highlighter = VALUES(highlighter),
-             title = VALUES(title),
-             description = VALUES(description),
-             written_by = VALUES(written_by),
-             status = VALUES(status),
-             content_version = VALUES(content_version),
-             synced_at = CURRENT_TIMESTAMP`,
-          [row.id, recordOrg, row.highlighter || null, row.title || '', blogDesc, row.written_by || null, prodStatus, row.content_version || 1, row.created_at || new Date()]
-        );
+        if (hasBlogView) {
+          await prodPool.query(
+            `INSERT INTO tb_web_blogs (id, org_code, highlighter, title, description, written_by, status, view, content_version, created_at, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE 
+               org_code = VALUES(org_code),
+               highlighter = VALUES(highlighter),
+               title = VALUES(title),
+               description = VALUES(description),
+               written_by = VALUES(written_by),
+               status = VALUES(status),
+               view = VALUES(view),
+               content_version = VALUES(content_version),
+               synced_at = CURRENT_TIMESTAMP`,
+            [row.id, recordOrg, row.highlighter || null, row.title || '', blogDesc, row.written_by || null, prodStatus, row.view || 'view', row.content_version || 1, row.created_at || new Date()]
+          );
+        } else {
+          await prodPool.query(
+            `INSERT INTO tb_web_blogs (id, org_code, highlighter, title, description, written_by, status, content_version, created_at, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON DUPLICATE KEY UPDATE 
+               org_code = VALUES(org_code),
+               highlighter = VALUES(highlighter),
+               title = VALUES(title),
+               description = VALUES(description),
+               written_by = VALUES(written_by),
+               status = VALUES(status),
+               content_version = VALUES(content_version),
+               synced_at = CURRENT_TIMESTAMP`,
+            [row.id, recordOrg, row.highlighter || null, row.title || '', blogDesc, row.written_by || null, prodStatus, row.content_version || 1, row.created_at || new Date()]
+          );
+        }
 
         // Also sync blog content if exists
         const [bcRows] = await pool.query(`SELECT * FROM tb_web_blog_content WHERE blog_id = ?`, [row.id]);
@@ -1270,8 +1358,8 @@ class ReleaseSyncService {
         const hasCareerCols = await this.ensureProdCareersColumns();
         if (hasCareerCols) {
           await prodPool.query(
-            `INSERT INTO tb_web_careers (id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, content_version, created_at, synced_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
+            `INSERT INTO tb_web_careers (id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, view, content_version, created_at, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
              ON DUPLICATE KEY UPDATE 
                org_code = VALUES(org_code),
                title = VALUES(title),
@@ -1285,6 +1373,7 @@ class ReleaseSyncService {
                requirements = VALUES(requirements),
                apply_link = VALUES(apply_link),
                status = VALUES(status),
+               view = VALUES(view),
                content_version = VALUES(content_version),
                created_at = COALESCE(VALUES(created_at), created_at),
                synced_at = CURRENT_TIMESTAMP`,
@@ -1302,6 +1391,7 @@ class ReleaseSyncService {
               safeSqlJson(row.requirements),
               row.apply_link || null,
               prodStatus,
+              row.view || 'view',
               row.content_version || 1,
               row.created_at || null,
             ]
@@ -2012,10 +2102,18 @@ class ReleaseSyncService {
           console.warn('[ReleaseSyncService] Commons color product propagation warning:', propErr.message);
         }
       } else if (tableName === 'tb_web_blogs') {
-        await prodPool.query(
-          `UPDATE tb_web_blogs SET org_code = ?, title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, content_version = ? WHERE id = ?`,
-          [prev.org_code, prev.title, safeSqlJson(prev.description), prev.written_by || null, prev.highlighter || null, prev.status || 'live', prev.content_version || 1, recordId]
-        );
+        const hasBlogView = await this.ensureProdBlogsColumns();
+        if (hasBlogView) {
+          await prodPool.query(
+            `UPDATE tb_web_blogs SET org_code = ?, title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, view = ?, content_version = ? WHERE id = ?`,
+            [prev.org_code, prev.title, safeSqlJson(prev.description), prev.written_by || null, prev.highlighter || null, prev.status || 'live', prev.view || 'view', prev.content_version || 1, recordId]
+          );
+        } else {
+          await prodPool.query(
+            `UPDATE tb_web_blogs SET org_code = ?, title = ?, description = ?, written_by = ?, highlighter = ?, status = ?, content_version = ? WHERE id = ?`,
+            [prev.org_code, prev.title, safeSqlJson(prev.description), prev.written_by || null, prev.highlighter || null, prev.status || 'live', prev.content_version || 1, recordId]
+          );
+        }
 
         if (prev._blog_content) {
           const bc = prev._blog_content;
@@ -2028,8 +2126,8 @@ class ReleaseSyncService {
         const hasCareerCols = await this.ensureProdCareersColumns();
         if (hasCareerCols) {
           await prodPool.query(
-            `UPDATE tb_web_careers SET org_code = ?, title = ?, department = ?, location = ?, employment_type = ?, experience = ?, qualification = ?, salary_range = ?, description = ?, requirements = ?, apply_link = ?, status = ?, content_version = ? WHERE id = ?`,
-            [prev.org_code, prev.title, prev.department || null, prev.location || null, prev.employment_type || null, prev.experience || null, prev.qualification || null, prev.salary_range || null, safeSqlJson(prev.description), safeSqlJson(prev.requirements), prev.apply_link || null, prev.status || 'live', prev.content_version || 1, recordId]
+            `UPDATE tb_web_careers SET org_code = ?, title = ?, department = ?, location = ?, employment_type = ?, experience = ?, qualification = ?, salary_range = ?, description = ?, requirements = ?, apply_link = ?, status = ?, view = ?, content_version = ? WHERE id = ?`,
+            [prev.org_code, prev.title, prev.department || null, prev.location || null, prev.employment_type || null, prev.experience || null, prev.qualification || null, prev.salary_range || null, safeSqlJson(prev.description), safeSqlJson(prev.requirements), prev.apply_link || null, prev.status || 'live', prev.view || 'view', prev.content_version || 1, recordId]
           );
         } else {
           await prodPool.query(
