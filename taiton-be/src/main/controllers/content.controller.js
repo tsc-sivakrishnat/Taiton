@@ -712,8 +712,8 @@ class ContentController {
           const defColKey = String(r.default_colour || '').trim().toLowerCase();
           const defVar = defColKey
             ? parsedVariants.find((v) =>
-                [v.colour, v.variantName, v.name].some((val) => String(val || '').trim().toLowerCase() === defColKey)
-              )
+              [v.colour, v.variantName, v.name].some((val) => String(val || '').trim().toLowerCase() === defColKey)
+            )
             : parsedVariants[0];
           const parsedOtherImgs = safeJsonParse(r.pdt_imgs, []);
           const defVarImg = defVar?.primary_img || defVar?.variantDisplay || parsedVariants.find((v) => v.primary_img || v.variantDisplay)?.primary_img || parsedVariants.find((v) => v.variantDisplay)?.variantDisplay || '';
@@ -770,7 +770,7 @@ class ContentController {
       }
 
       if (type === 'variant') {
-        let sql = `SELECT v.id, v.sort_order, v.org_code, v.pdt_id, v.var_code, v.name, v.colour, v.price, v.discount, v.discount_type, v.sku, v.primary_img, v.imgs, v.url_slug, v.status, v.created_at, v.updated_at FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(TRIM(COALESCE(v.status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (p.id IS NULL OR LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived'))`;
+        let sql = `SELECT v.id, v.sort_order, v.org_code, v.pdt_id, v.var_code, v.name, v.colour, v.price, v.discount, v.discount_type, v.sku, v.primary_img, v.imgs, v.url_slug, v.status, v.created_at, v.updated_at, p.pdt_code AS product_code, p.product AS product_name FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE LOWER(TRIM(COALESCE(v.status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (p.id IS NULL OR LOWER(TRIM(COALESCE(p.status, ''))) NOT IN ('deleted', 'inactive', 'archived'))`;
         const params = [];
         if (orgCode) {
           sql += ` AND (LOWER(v.org_code) = LOWER(?) OR (v.org_code IS NULL AND LOWER(p.org_code) = LOWER(?)))`;
@@ -834,6 +834,8 @@ class ContentController {
             variant_id: String(r.id),
             sort_order: r.sort_order || r.id,
             product_id: r.pdt_id,
+            product_code: r.product_code || '',
+            product_name: r.product_name || '',
             variantCode: r.var_code,
             variant_code: r.var_code,
             var_code: r.var_code,
@@ -1570,24 +1572,26 @@ class ContentController {
           s = seoRows[0] || {};
         } catch (e) { }
 
-        let parsedVariants = safeJsonParse(r.variants, []);
-        if (!Array.isArray(parsedVariants) || parsedVariants.length === 0) {
-          try {
-            const [tbVars] = await pool.execute(
-              `SELECT var_code, name, colour, primary_img, imgs FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY sort_order ASC, id ASC`,
-              [r.id]
-            );
-            parsedVariants = tbVars.map((v) => ({
-              variantId: v.var_code || '',
-              variantName: v.name || '',
-              variantDisplay: v.primary_img || '',
-              primary_img: v.primary_img || '',
-              imgs: safeJsonParse(v.imgs, []),
-              colour: v.colour || '',
-              sku: v.var_code || '',
-            }));
-          } catch (vErr) { }
-        }
+        const infoVariants = safeJsonParse(r.variants, []);
+        let tableVariants = [];
+        try {
+          const [tbVars] = await pool.execute(
+            `SELECT var_code, name, colour, primary_img, imgs FROM tb_pdt_variants WHERE pdt_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY sort_order ASC, id ASC`,
+            [r.id]
+          );
+          tableVariants = tbVars.map((v) => ({
+            variantId: v.var_code || '',
+            variantName: v.name || '',
+            variantDisplay: v.primary_img || '',
+            primary_img: v.primary_img || '',
+            imgs: safeJsonParse(v.imgs, []),
+            colour: v.colour || '',
+            sku: v.var_code || '',
+          }));
+        } catch (vErr) { }
+        const parsedVariants = tableVariants.length > 0
+          ? tableVariants
+          : (Array.isArray(infoVariants) ? infoVariants : []);
         const parsedKits = safeJsonParse(r.kits, []);
         const item = {
           id: r.id,
