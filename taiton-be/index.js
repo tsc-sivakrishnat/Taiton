@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const path = require('path');
-const { testConnection } = require('./src/resources/connection');
+// const { testConnection } = require('./src/resources/connection');
 const cpanelRoutes = require('./src/main/routes/api.routes');
 
 // 1. Base / fallback .env
@@ -34,35 +34,35 @@ app.use('/cpanel-api/uploads', express.static(path.join(__dirname, 'public/uploa
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 // Health Check Routes
-app.get('/health', async (req, res) => {
-  const dbConnected = await testConnection();
-  const statusCode = dbConnected ? 200 : 503;
-  res.status(statusCode).json({
-    status: 'online',
-    database: dbConnected ? 'connected' : 'disconnected',
-    timestamp: new Date().toISOString(),
-  });
-});
+// app.get('/health', async (req, res) => {
+//   const dbConnected = await testConnection();
+//   const statusCode = dbConnected ? 200 : 503;
+//   res.status(statusCode).json({
+//     status: 'online',
+//     database: dbConnected ? 'connected' : 'disconnected',
+//     timestamp: new Date().toISOString(),
+//   });
+// });
 
-app.get('/health/db', async (req, res) => {
-  const dbConnected = await testConnection();
-  if (dbConnected) {
-    return res.status(200).json({
-      success: true,
-      status: 'connected',
-      database: process.env.DB_NAME,
-      host: process.env.DB_HOST,
-      port: process.env.DB_PORT,
-    });
-  } else {
-    return res.status(503).json({
-      success: false,
-      status: 'disconnected',
-      database: process.env.DB_NAME,
-      error: 'Could not establish connection to MySQL database server',
-    });
-  }
-});
+// app.get('/health/db', async (req, res) => {
+//   const dbConnected = await testConnection();
+//   if (dbConnected) {
+//     return res.status(200).json({
+//       success: true,
+//       status: 'connected',
+//       database: process.env.DB_NAME,
+//       host: process.env.DB_HOST,
+//       port: process.env.DB_PORT,
+//     });
+//   } else {
+//     return res.status(503).json({
+//       success: false,
+//       status: 'disconnected',
+//       database: process.env.DB_NAME,
+//       error: 'Could not establish connection to MySQL database server',
+//     });
+//   }
+// });
 
 // Primary CPanel API Routes mounted under /cpanel-api and /api
 app.use('/cpanel-api', cpanelRoutes);
@@ -119,17 +119,17 @@ const server = app.listen(PORT, () => {
   console.log(`[Server] Taiton Backend running on port ${PORT}`);
 
   // Verify Database Connection asynchronously in background without delaying port binding
-  testConnection()
-    .then((isDbConnected) => {
-      if (!isDbConnected) {
-        console.warn('[Server] Warning: Proceeding without verified database connection.');
-      } else {
-        console.log('[Server] Database verified and ready.');
-      }
-    })
-    .catch((err) => {
-      console.error('[Server] Database check error:', err.message);
-    });
+  // testConnection()
+  //   .then((isDbConnected) => {
+  //     if (!isDbConnected) {
+  //       console.warn('[Server] Warning: Proceeding without verified database connection.');
+  //     } else {
+  //       console.log('[Server] Database verified and ready.');
+  //     }
+  //   })
+  //   .catch((err) => {
+  //     console.error('[Server] Database check error:', err.message);
+  //   });
 });
 
 
