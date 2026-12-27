@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { pool, prodPool, prodDbName } = require('../../resources/connection');
 const { logAudit } = require('../utils/auditLogger');
+const { dropVariantUniqueConstraints } = require('../utils/variantSchemaHelper');
 
 function generateUuid() {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -137,6 +138,24 @@ class ReleaseSyncService {
         } catch (e) {
           console.warn(`[ReleaseSyncService.ensureColorSyncColumns] ${label}.${table}.${col}:`, e.message);
         }
+      }
+      try {
+        const [idxRows] = await targetPool.query(`SHOW INDEX FROM tb_pdt_products`);
+        const hasUnique = Array.isArray(idxRows) && idxRows.some((r) => String(r.Key_name || '') === 'uq_org_pdt_code');
+        const hasNonUnique = Array.isArray(idxRows) && idxRows.some((r) => String(r.Key_name || '') === 'ix_org_pdt_code');
+        if (hasUnique) {
+          if (!hasNonUnique) {
+            await targetPool.query(`ALTER TABLE tb_pdt_products ADD INDEX ix_org_pdt_code (org_code, pdt_code)`);
+          }
+          await targetPool.query(`ALTER TABLE tb_pdt_products DROP INDEX uq_org_pdt_code`);
+        }
+      } catch (idxErr) {
+        console.warn(`[ReleaseSyncService.ensureColorSyncColumns] ${label}.tb_pdt_products index:`, idxErr.message);
+      }
+      try {
+        await dropVariantUniqueConstraints(targetPool);
+      } catch (varIdxErr) {
+        console.warn(`[ReleaseSyncService.ensureColorSyncColumns] ${label}.tb_pdt_variants index:`, varIdxErr.message);
       }
     };
     try {
@@ -1187,8 +1206,7 @@ class ReleaseSyncService {
           await this.ensureProductInProduction(row.pdt_id, recordOrg);
         }
 
-        await prodPool.query(
-          `INSERT INTO tb_pdt_variants (id, pdt_id, var_code, name, colour, price, discount, sku, primary_img, imgs, url_slug, sort_order, status, content_version, synced_at)
+        const varSyncSql = `INSERT INTO tb_pdt_variants (id, pdt_id, var_code, name, colour, price, discount, sku, primary_img, imgs, url_slug, sort_order, status, content_version, synced_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
            ON DUPLICATE KEY UPDATE 
              pdt_id = VALUES(pdt_id),
@@ -1204,24 +1222,33 @@ class ReleaseSyncService {
              sort_order = VALUES(sort_order),
              status = VALUES(status),
              content_version = VALUES(content_version),
-             synced_at = CURRENT_TIMESTAMP`,
-          [
-            row.id,
-            row.pdt_id,
-            row.var_code || `VAR-${row.id}`,
-            row.name || '',
-            row.colour || null,
-            row.price ?? 0,
-            row.discount ?? 0,
-            row.sku || '',
-            safeSqlJson(row.primary_img),
-            safeSqlJson(row.imgs),
-            row.url_slug || null,
-            row.sort_order || row.id,
-            prodStatus,
-            row.content_version || 1,
-          ]
-        );
+             synced_at = CURRENT_TIMESTAMP`;
+        const varSyncParams = [
+          row.id,
+          row.pdt_id,
+          row.var_code || `VAR-${row.id}`,
+          row.name || '',
+          row.colour || null,
+          row.price ?? 0,
+          row.discount ?? 0,
+          row.sku || '',
+          safeSqlJson(row.primary_img),
+          safeSqlJson(row.imgs),
+          row.url_slug || null,
+          row.sort_order || row.id,
+          prodStatus,
+          row.content_version || 1,
+        ];
+        try {
+          await prodPool.query(varSyncSql, varSyncParams);
+        } catch (varSyncErr) {
+          if (varSyncErr.code === 'ER_DUP_ENTRY') {
+            await dropVariantUniqueConstraints(prodPool);
+            await prodPool.query(varSyncSql, varSyncParams);
+          } else {
+            throw varSyncErr;
+          }
+        }
 
         // Sync commons colors swatch hex codes to web_schema so variant colors stay accurate
         try {

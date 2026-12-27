@@ -612,8 +612,36 @@ async function ensureSchema() {
     } catch (e) { }
 
     try {
-      // Sync DB table status for rejected or approved items based on tb_org_approvals
-
+      // Sync DB table status for rejected or approved items based on the latest tb_org_approvals row only,
+      // never overwriting inactive, deleted, archived, or active/published statuses.
+      await connection.query(
+        `UPDATE tb_board_users u
+         JOIN tb_org_approvals a ON a.table_name = 'tb_board_users' AND a.record_id = u.id
+         SET u.status = 'active', u.isActive = 1
+         WHERE a.approval_status = 'approved'
+           AND NOT EXISTS (SELECT 1 FROM tb_org_approvals a2 WHERE a2.table_name = a.table_name AND a2.record_id = a.record_id AND a2.id > a.id)
+           AND LOWER(TRIM(COALESCE(u.status, ''))) NOT IN ('inactive', 'deleted', 'archived')`
+      );
+      await connection.query(
+        `UPDATE tb_board_users u
+         JOIN tb_org_approvals a ON a.table_name = 'tb_board_users' AND a.record_id = u.id
+         SET u.status = 'rejected', u.isActive = 0
+         WHERE a.approval_status = 'rejected'
+           AND NOT EXISTS (SELECT 1 FROM tb_org_approvals a2 WHERE a2.table_name = a.table_name AND a2.record_id = a.record_id AND a2.id > a.id)
+           AND LOWER(TRIM(COALESCE(u.status, ''))) NOT IN ('inactive', 'deleted', 'archived', 'active', 'approved')`
+      );
+      await connection.query(`UPDATE tb_board_users SET status = 'active', isActive = 1 WHERE status = 'approved'`);
+      for (const tbl of ['tb_pdt_variants', 'tb_pdt_products', 'tb_pdt_categories', 'tb_pdt_sub_categories', 'tb_web_spaces']) {
+        await connection.query(
+          `UPDATE \`${tbl}\` t
+           JOIN tb_org_approvals a ON a.table_name = ? AND a.record_id = t.id
+           SET t.status = 'rejected'
+           WHERE a.approval_status = 'rejected'
+             AND NOT EXISTS (SELECT 1 FROM tb_org_approvals a2 WHERE a2.table_name = a.table_name AND a2.record_id = a.record_id AND a2.id > a.id)
+             AND LOWER(TRIM(COALESCE(t.status, ''))) NOT IN ('inactive', 'deleted', 'archived', 'live', 'ready_to_live', 'approved')`,
+          [tbl]
+        );
+      }
 
       const tablesToSync = [
         { name: 'tb_board_users', type: 'user', titleCol: 'full_name' },

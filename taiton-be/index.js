@@ -4,6 +4,7 @@ const cors = require('cors');
 const dotenv = require('dotenv');
 const path = require('path');
 const { testConnection } = require('./src/resources/connection');
+const { startNightlyWebDataSyncScheduler } = require('./src/main/services/webDataSync.service');
 const cpanelRoutes = require('./src/main/routes/api.routes');
 
 // 1. Base / fallback .env
@@ -125,6 +126,7 @@ const server = app.listen(PORT, () => {
         console.warn('[Server] Warning: Proceeding without verified database connection.');
       } else {
         console.log('[Server] Database verified and ready.');
+        startNightlyWebDataSyncScheduler();
       }
     })
     .catch((err) => {

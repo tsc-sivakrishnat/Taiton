@@ -242,9 +242,47 @@ class OrgController {
     try {
       const { orgId, userId } = req.params;
       const targetUserId = userId || req.params.id;
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, full_name, email, status FROM tb_board_users WHERE id = ? LIMIT 1`,
+        [targetUserId]
+      );
+      const targetUser = rows[0];
+      if (targetUser) {
+        if (targetUser.status === 'pending_approval') {
+          return res.status(400).json({
+            success: false,
+            error: 'Record Locked',
+            message: 'This user account is currently pending approval.',
+          });
+        }
+        const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+        const approvalStatus = await evaluateApprovalRuleAndStatus({
+          orgCode: targetUser.org_code || orgId || req.user?.org_code || 'taiton',
+          type: 'user',
+          title: `${targetUser.full_name || 'User'} (${targetUser.email || targetUserId})`,
+          insertId: Number(targetUserId),
+          tableName: 'tb_board_users',
+          req,
+          action: 'deleted',
+        });
+        if (approvalStatus === 'pending_approval') {
+          await pool.execute(
+            `UPDATE tb_board_users SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [targetUserId]
+          );
+          return res.status(200).json({
+            success: true,
+            pendingApproval: true,
+            status: 'pending_approval',
+            message: `Administrator "${targetUser.email}" deletion submitted for approval`,
+          });
+        }
+      }
+
       await orgService.deleteOrgAdmin(orgId, targetUserId);
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: 'Organization administrator removed successfully',
       });
     } catch (error) {
@@ -566,9 +604,42 @@ class OrgController {
   async deleteApprovalRule(req, res) {
     try {
       const { id } = req.params;
+      const [rows] = await pool.execute(
+        `SELECT r.id, r.org_code, cr.page as route_name, cr.route as route_path
+         FROM tb_org_rules r
+         LEFT JOIN tb_config_routes cr ON r.route_id = cr.id
+         WHERE r.id = ? LIMIT 1`,
+        [id]
+      );
+      const rule = rows[0];
+      if (!rule) {
+        return res.status(404).json({ success: false, message: `Approval rule #${id} not found` });
+      }
+
+      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode: rule.org_code || req.user?.org_code || 'taiton',
+        type: 'approval_rule',
+        title: `Rule: ${rule.route_name || rule.route_path || `#${id}`}`,
+        insertId: Number(id),
+        tableName: 'tb_org_rules',
+        req,
+        action: 'deleted',
+      });
+
+      if (approvalStatus === 'pending_approval') {
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: 'Approval rule deletion submitted for approval',
+        });
+      }
+
       await pool.execute(`DELETE FROM tb_org_rules WHERE id = ?`, [id]);
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: 'Approval rule deleted successfully',
       });
     } catch (error) {

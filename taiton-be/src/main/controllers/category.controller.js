@@ -99,7 +99,51 @@ class CategoryController {
   async deleteCategory(req, res) {
     try {
       const { id } = req.params;
-      const orgCode = req.query.org_code || 'techtrole';
+      const orgCode = req.query.org_code || req.user?.org_code || 'techtrole';
+      const { pool } = require('../../resources/connection');
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, category, status FROM tb_pdt_categories WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      const cat = rows[0];
+      if (!cat) {
+        return res.status(404).json({
+          success: false,
+          message: `Category with ID ${id} not found`,
+        });
+      }
+      if (cat.status === 'pending_approval') {
+        return res.status(400).json({
+          success: false,
+          error: 'Record Locked',
+          message: 'This category is currently pending approval.',
+        });
+      }
+
+      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode: cat.org_code || orgCode,
+        type: 'category',
+        title: cat.category || `Category #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_pdt_categories',
+        req,
+        action: 'deleted',
+      });
+
+      if (approvalStatus === 'pending_approval') {
+        await pool.execute(
+          `UPDATE tb_pdt_categories SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [id]
+        );
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: `Category "${cat.category || `#${id}`}" deletion submitted for approval`,
+        });
+      }
+
       const deleted = await categoryService.deleteCategory(id, orgCode);
       if (!deleted) {
         return res.status(404).json({
@@ -109,6 +153,7 @@ class CategoryController {
       }
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: 'Category archived successfully',
       });
     } catch (error) {

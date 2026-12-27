@@ -125,6 +125,19 @@ class UiLayoutController {
         const comp = await uiLayoutQueries.getComponentById(componentId);
         const compTitle = `UI Layout: ${comp ? comp.label : componentId} (${page ? page.name : `Page #${pageId}`})`;
 
+        const { pool } = require('../../resources/connection');
+        let isUiLayoutEdit = false;
+        try {
+          const [existingUi] = await pool.query(
+            `SELECT pc.id FROM tb_ui_page_components pc
+             INNER JOIN tb_ui_component_content cnt ON cnt.page_component_id = pc.id
+             WHERE LOWER(pc.org_code) = LOWER(?) AND pc.page_route_id = ? AND pc.component_id = ?
+             LIMIT 1`,
+            [orgCode, Number(page?.id || pageId), Number(componentId)]
+          );
+          isUiLayoutEdit = existingUi.length > 0;
+        } catch (_) {}
+
         // Evaluate if there are maker approval rules for this role on UI Layouts
         const evaluatedStatus = await evaluateApprovalRuleAndStatus({
           orgCode,
@@ -133,6 +146,7 @@ class UiLayoutController {
           insertId: 0,
           tableName: 'tb_ui_component_content',
           req,
+          action: isUiLayoutEdit ? 'edited' : 'created',
         });
 
         // If rule exists for maker: 'pending_approval'
@@ -307,8 +321,33 @@ class UiLayoutController {
   async deleteTestimonial(req, res) {
     try {
       const { pool } = require('../../resources/connection');
-      await pool.execute(`UPDATE tb_web_testimonials SET status = 'deleted' WHERE id = ?`, [req.params.id]);
-      return res.status(200).json({ success: true, message: 'Testimonial deleted' });
+      const { id } = req.params;
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, name FROM tb_web_testimonials WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      const row = rows[0];
+      const orgCode = row?.org_code || getOrgCode(req) || 'taiton';
+      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode,
+        type: 'testimonial',
+        title: row?.name || `Testimonial #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_web_testimonials',
+        req,
+        action: 'deleted',
+      });
+      if (approvalStatus === 'pending_approval') {
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: 'Testimonial deletion submitted for approval',
+        });
+      }
+      await pool.execute(`UPDATE tb_web_testimonials SET status = 'deleted' WHERE id = ?`, [id]);
+      return res.status(200).json({ success: true, pendingApproval: false, message: 'Testimonial deleted' });
     } catch (error) {
       console.error('[UiLayoutController.deleteTestimonial] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to delete testimonial', error: error.message });

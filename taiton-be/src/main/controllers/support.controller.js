@@ -254,8 +254,50 @@ class SupportController {
       const { id } = req.params;
       const rawOrg = req.headers?.['x-org-code'] || req.query.org_code || req.user?.org_code || null;
       const orgCode = rawOrg === 'techtrole' ? 'tait' : rawOrg;
+
+      const idStr = String(id || '');
+      if (!idStr.startsWith('prod_') && !idStr.startsWith('wr_')) {
+        const { pool } = require('../../resources/connection');
+        const [rows] = await pool.execute(
+          `SELECT id, org_code, name, email, status FROM tb_web_contact WHERE id = ? LIMIT 1`,
+          [id]
+        );
+        const row = rows[0];
+        if (row) {
+          if (row.status === 'pending_approval') {
+            return res.status(400).json({
+              success: false,
+              error: 'Record Locked',
+              message: 'This web response is currently pending approval.',
+            });
+          }
+          const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+          const approvalStatus = await evaluateApprovalRuleAndStatus({
+            orgCode: row.org_code || orgCode || 'taiton',
+            type: 'web_response',
+            title: `${row.name || 'Inquiry'} (${row.email || `#${id}`})`,
+            insertId: Number(id),
+            tableName: 'tb_web_contact',
+            req,
+            action: 'deleted',
+          });
+          if (approvalStatus === 'pending_approval') {
+            await pool.execute(
+              `UPDATE tb_web_contact SET status = 'pending_approval' WHERE id = ?`,
+              [id]
+            );
+            return res.status(200).json({
+              success: true,
+              pendingApproval: true,
+              status: 'pending_approval',
+              message: 'Web response deletion submitted for approval',
+            });
+          }
+        }
+      }
+
       await supportService.deleteWebResponse(id, orgCode);
-      return res.status(200).json({ success: true, message: 'Web response deleted' });
+      return res.status(200).json({ success: true, pendingApproval: false, message: 'Web response deleted' });
     } catch (error) {
       console.error('[SupportController.deleteWebResponse] Error:', error);
       return res.status(500).json({ success: false, message: 'Failed to delete web response', error: error.message });

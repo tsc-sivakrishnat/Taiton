@@ -5,6 +5,7 @@ const contentService = require('../services/content.service');
 const spacesController = require('./spaces.controller');
 const videosController = require('./videos.controller');
 const { logAudit } = require('../utils/auditLogger');
+const { dropVariantUniqueConstraints } = require('../utils/variantSchemaHelper');
 
 const jwt = require('jsonwebtoken');
 
@@ -39,10 +40,193 @@ async function ensureProductStatusEnum() {
     await pool.query(
       `ALTER TABLE tb_pdt_products MODIFY COLUMN status ENUM('draft','pending_seo','pending_approval','approved','rejected','ready_to_live','live','inactive','deleted','archived') NOT NULL DEFAULT 'draft'`
     );
+    const [idxRows] = await pool.query(`SHOW INDEX FROM tb_pdt_products`);
+    const hasUnique = Array.isArray(idxRows) && idxRows.some((r) => String(r.Key_name || '') === 'uq_org_pdt_code');
+    const hasNonUnique = Array.isArray(idxRows) && idxRows.some((r) => String(r.Key_name || '') === 'ix_org_pdt_code');
+    if (hasUnique) {
+      if (!hasNonUnique) {
+        await pool.query(`ALTER TABLE tb_pdt_products ADD INDEX ix_org_pdt_code (org_code, pdt_code)`);
+      }
+      await pool.query(`ALTER TABLE tb_pdt_products DROP INDEX uq_org_pdt_code`);
+    }
     _productStatusReady = true;
   } catch (e) {
     console.warn('[ensureProductStatusEnum] warning:', e.message);
   }
+}
+
+let _variantIndexReady = false;
+async function ensureVariantCodeAllowsReuse() {
+  if (_variantIndexReady) return;
+  try {
+    await dropVariantUniqueConstraints(pool);
+    _variantIndexReady = true;
+  } catch (e) {
+    console.warn('[ensureVariantCodeAllowsReuse] warning:', e.message);
+  }
+}
+
+async function resolveCategoryLevelForDupCheck(pool, { rawType, cleanType, parentId }) {
+  const rawChoice = String(rawType || cleanType || '').toLowerCase();
+  if (cleanType === 's2c' || rawChoice === 's2c' || rawChoice === 'sub sub category' || rawChoice === 'subsubcategory') {
+    return 's2c';
+  }
+  if (cleanType === 'sc' || cleanType === 'subcategory' || rawChoice === 'sc' || rawChoice === 'sub category' || rawChoice === 'subcategory') {
+    if (Number(parentId) > 0) {
+      try {
+        const [pRows] = await pool.execute('SELECT parent_id FROM tb_pdt_categories WHERE id = ?', [Number(parentId)]);
+        if (pRows[0] && Number(pRows[0].parent_id) > 0) return 's2c';
+      } catch (e) { }
+    }
+    return 'sc';
+  }
+  if (Number(parentId) > 0) {
+    try {
+      const [pRows] = await pool.execute('SELECT parent_id FROM tb_pdt_categories WHERE id = ?', [Number(parentId)]);
+      return (pRows[0] && Number(pRows[0].parent_id) > 0) ? 's2c' : 'sc';
+    } catch (e) {
+      return 'sc';
+    }
+  }
+  return 'cat';
+}
+
+async function assertUniqueCategoryName(pool, { orgCode, title, level, excludeId = null }) {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) {
+    const err = new Error('Category name is mandatory.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const exId = excludeId ? Number(excludeId) : null;
+  const [dupRows] = await pool.execute(
+    `SELECT id, category, status FROM tb_pdt_categories
+     WHERE LOWER(org_code) = LOWER(?)
+       AND (? IS NULL OR id != ?)
+       AND LOWER(TRIM(category)) = LOWER(TRIM(?))
+       AND (
+         CASE
+           WHEN LOWER(TRIM(COALESCE(type, ''))) IN ('s2c', 'sub sub category', 'subsubcategory') THEN 's2c'
+           WHEN LOWER(TRIM(COALESCE(type, ''))) IN ('sc', 'sub category', 'subcategory') THEN 'sc'
+           ELSE 'cat'
+         END
+       ) = ?
+       AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('inactive', 'deleted', 'archived')
+     LIMIT 1`,
+    [orgCode, exId, exId, cleanTitle, level]
+  );
+  if (dupRows.length > 0) {
+    const levelLabel = level === 's2c' ? 'Sub-Sub Category' : level === 'sc' ? 'Sub Category' : 'Category';
+    const err = new Error(`${levelLabel} "${cleanTitle}" already exists.`);
+    err.statusCode = 409;
+    throw err;
+  }
+}
+
+async function assertUniqueProductCode(pool, { orgCode, pdtCode, excludeId = null }) {
+  const cleanCode = String(pdtCode || '').trim();
+  if (!cleanCode) {
+    const err = new Error('Product Code is mandatory.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const exId = excludeId ? Number(excludeId) : null;
+  const [dupRows] = await pool.execute(
+    `SELECT id, pdt_code, status FROM tb_pdt_products
+     WHERE LOWER(org_code) = LOWER(?)
+       AND (? IS NULL OR id != ?)
+       AND LOWER(TRIM(pdt_code)) = LOWER(TRIM(?))
+       AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('inactive', 'deleted', 'archived')
+     LIMIT 1`,
+    [orgCode, exId, exId, cleanCode]
+  );
+  if (dupRows.length > 0) {
+    const err = new Error(`Product Code "${cleanCode}" already exists. Please use a unique Product Code.`);
+    err.statusCode = 409;
+    throw err;
+  }
+}
+
+async function cascadeDeactivateProductVariants(pool, { pdtIds, nextStatus }) {
+  const cleanIds = Array.from(new Set((pdtIds || []).map(Number).filter((n) => n > 0)));
+  if (cleanIds.length === 0) return 0;
+  const placeholders = cleanIds.map(() => '?').join(',');
+  const [res] = await pool.execute(
+    `UPDATE tb_pdt_variants
+     SET status = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE pdt_id IN (${placeholders})
+       AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'archived')`,
+    [nextStatus, ...cleanIds]
+  );
+  return res?.affectedRows || 0;
+}
+
+async function cascadeDeactivateCategoryTree(pool, { rootCategoryId, nextStatus }) {
+  const rootId = Number(rootCategoryId);
+  if (!rootId || rootId <= 0) return { categories: 0, products: 0, variants: 0 };
+
+  const visitedCatIds = new Set([rootId]);
+  let frontier = [rootId];
+  while (frontier.length > 0) {
+    const placeholders = frontier.map(() => '?').join(',');
+    const [children] = await pool.execute(
+      `SELECT id FROM tb_pdt_categories WHERE parent_id IN (${placeholders})`,
+      frontier
+    );
+    const nextFrontier = [];
+    for (const ch of children) {
+      const cid = Number(ch.id);
+      if (cid > 0 && !visitedCatIds.has(cid)) {
+        visitedCatIds.add(cid);
+        nextFrontier.push(cid);
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const allCatIds = Array.from(visitedCatIds);
+  const descendantCatIds = allCatIds.filter((cid) => cid !== rootId);
+  let deactivatedCategories = 0;
+  if (descendantCatIds.length > 0) {
+    const catPlaceholders = descendantCatIds.map(() => '?').join(',');
+    const [catRes] = await pool.execute(
+      `UPDATE tb_pdt_categories
+       SET status = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id IN (${catPlaceholders})
+         AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'archived')`,
+      [nextStatus, ...descendantCatIds]
+    );
+    deactivatedCategories = catRes?.affectedRows || 0;
+  }
+
+  const allPlaceholders = allCatIds.map(() => '?').join(',');
+  const [pdtRows] = await pool.execute(
+    `SELECT id FROM tb_pdt_products
+     WHERE parent_id IN (${allPlaceholders}) OR sub_id IN (${allPlaceholders})`,
+    [...allCatIds, ...allCatIds]
+  );
+  const pdtIds = Array.from(new Set(pdtRows.map((r) => Number(r.id)).filter((n) => n > 0)));
+
+  let deactivatedProducts = 0;
+  let deactivatedVariants = 0;
+  if (pdtIds.length > 0) {
+    const pdtPlaceholders = pdtIds.map(() => '?').join(',');
+    const [pdtRes] = await pool.execute(
+      `UPDATE tb_pdt_products
+       SET status = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id IN (${pdtPlaceholders})
+         AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'archived')`,
+      [nextStatus, ...pdtIds]
+    );
+    deactivatedProducts = pdtRes?.affectedRows || 0;
+    deactivatedVariants = await cascadeDeactivateProductVariants(pool, { pdtIds, nextStatus });
+  }
+
+  return {
+    categories: deactivatedCategories,
+    products: deactivatedProducts,
+    variants: deactivatedVariants,
+  };
 }
 
 function resolveAlignedProductThumbnail({ variantImg, productImg, commonImgs, variantExtraImgs } = {}) {
@@ -190,7 +374,7 @@ function normalizeRole(r) {
   return s;
 }
 
-async function evaluateApprovalRuleAndStatus({ orgCode, type, title, insertId, tableName, req, skipNotification = false }) {
+async function evaluateApprovalRuleAndStatus({ orgCode, type, title, insertId, tableName, req, skipNotification = false, action = 'created', deleteTargetStatus = null }) {
   try {
     const user = extractUserFromReq(req);
     const userRole = user?.role || user?.roleCode || user?.role_code || 'organization_admin';
@@ -214,6 +398,18 @@ async function evaluateApprovalRuleAndStatus({ orgCode, type, title, insertId, t
       const routeStr = String(rule.route_path || '').toLowerCase();
       const routeName = String(rule.route_name || '').toLowerCase();
 
+      if (contentTypeClean === 'web_notification' || contentTypeClean === 'web_notifications' || tableName === 'tb_web_notifications') {
+        return routeStr.includes('web-notification') || routeName.includes('web notification') || routeStr.includes('notification') || routeName.includes('notification');
+      }
+      if (contentTypeClean === 'web_response' || contentTypeClean === 'customer_request' || tableName === 'tb_web_contact' || tableName === 'tb_web_responses') {
+        return routeStr.includes('web-response') || routeName.includes('web response') || routeStr.includes('customer-request') || routeName.includes('customer request') || routeStr.includes('response');
+      }
+      if (contentTypeClean === 'approval_rule' || contentTypeClean === 'rule' || tableName === 'tb_org_rules') {
+        return routeStr.includes('approval-rule') || routeName.includes('rule') || rule.route_id === 21;
+      }
+      if (contentTypeClean === 'testimonial' || tableName === 'tb_web_testimonials') {
+        return routeStr.includes('ui-layout') || routeStr.includes('uilayout') || routeStr.includes('layout') || routeName.includes('layout') || rule.route_id === 35;
+      }
       if (contentTypeClean === 'career' || contentTypeClean === 'careers' || tableName === 'tb_web_careers') {
         return routeStr.includes('career') || routeName.includes('career') || routeStr.includes('job') || routeName.includes('job') || rule.route_id === 14;
       }
@@ -288,14 +484,33 @@ async function evaluateApprovalRuleAndStatus({ orgCode, type, title, insertId, t
     }
 
     const pendingStatus = 'pending_approval';
+    const actionNorm = String(action || '').toLowerCase();
+    const isDeleteAction = actionNorm === 'deleted' || actionNorm === 'delete';
+    const actionVerb = isDeleteAction ? 'Deleted' : (actionNorm === 'edited' ? 'Edited' : 'Created');
+    const notifAction = isDeleteAction ? 'requested to delete' : (actionVerb === 'Edited' ? 'edited' : 'created');
 
-    await pool.execute(
-      `INSERT INTO tb_org_approvals (org_code, table_name, type, title, record_id, maker, maker_name, message, approval_status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      [orgCode, tableName, type, title, insertId, userId, userName, `Submitted ${type} "${title}" for approval`]
+    const [existingPending] = await pool.execute(
+      `SELECT id FROM tb_org_approvals
+       WHERE LOWER(table_name) = LOWER(?) AND record_id = ? AND approval_status = 'pending'
+       LIMIT 1`,
+      [tableName, insertId]
     );
 
-    if (!skipNotification && allCheckerRoles.length > 0) {
+    const approvalMessage = isDeleteAction
+      ? (String(deleteTargetStatus || '').toLowerCase() === 'inactive'
+          ? `Deleted ${type} "${title}" (pending approval to mark inactive)`
+          : `Deleted ${type} "${title}" and submitted for approval`)
+      : `${actionVerb} ${type} "${title}" and submitted for approval`;
+
+    if (existingPending.length === 0) {
+      await pool.execute(
+        `INSERT INTO tb_org_approvals (org_code, table_name, type, title, record_id, maker, maker_name, message, approval_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+        [orgCode, tableName, type, title, insertId, userId, userName, approvalMessage]
+      );
+    }
+
+    if (!skipNotification && allCheckerRoles.length > 0 && existingPending.length === 0) {
       try {
         const rawCheckers = allCheckerRoles.map(r => String(r || '').toLowerCase().trim().replace(/[\s-]+/g, '_'));
         const normCheckers = allCheckerRoles.map(normalizeRole);
@@ -309,7 +524,7 @@ async function evaluateApprovalRuleAndStatus({ orgCode, type, title, insertId, t
           [orgCode, ...allCheckerTerms]
         );
 
-        const notifMsg = `Approval required: ${userName} (${userRole}) submitted ${type} "${title}" for approval.`;
+        const notifMsg = `Approval required: ${userName} (${userRole}) ${notifAction} ${type} "${title}" for approval.`;
 
         for (const u of checkerUsers) {
           if (Number(u.id) !== Number(userId)) {
@@ -354,33 +569,47 @@ class ContentController {
 
       if (cleanType === 'blogs' || cleanType === 'blog') {
         const blogs = await contentService.getBlogs(orgCode);
-        const items = blogs.map((r) => ({
-          id: r.id,
-          orgCode: r.org_code || orgCode,
-          type: 'blog',
-          title: r.title,
-          summary: r.description || r.title,
-          status: r.status,
-          view: r.view || 'view',
-          payload: {
-            blog_id: `blog-${r.id}`,
-            highlighter: r.highlighter,
+        const items = blogs.map((r) => {
+          let parsedPostContent = {};
+          if (r.post_content) {
+            try {
+              if (typeof r.post_content === 'string' && r.post_content.trim().startsWith('{')) {
+                parsedPostContent = JSON.parse(r.post_content);
+              }
+            } catch (e) { }
+          }
+          return {
+            id: r.id,
+            orgCode: r.org_code || orgCode,
+            type: 'blog',
             title: r.title,
-            description: r.description,
-            written_by: r.written_by,
-            author_name: r.written_by || currentUser || 'Admin',
-            featured_image: r.primary_image,
-            primary_image: r.primary_image,
-            post_content: r.post_content,
+            summary: r.description || r.title,
             status: r.status,
             view: r.view || 'view',
-            ...r,
-          },
-          createdBy: r.written_by || currentUser || 'Admin',
-          created_by_name: r.written_by || currentUser || 'Admin',
-          createdAt: r.created_at,
-          updatedAt: r.updated_at,
-        }));
+            payload: {
+              blog_id: `blog-${r.id}`,
+              highlighter: r.highlighter,
+              blog_category: parsedPostContent.blog_category || r.highlighter || null,
+              sub_category: parsedPostContent.sub_category || parsedPostContent.subCategory || null,
+              sub_sub_category: parsedPostContent.sub_sub_category || parsedPostContent.subSubCategory || null,
+              title: r.title,
+              description: r.description,
+              written_by: r.written_by,
+              author_name: r.written_by || currentUser || 'Admin',
+              featured_image: r.primary_image,
+              primary_image: r.primary_image,
+              post_content: r.post_content,
+              status: r.status,
+              view: r.view || 'view',
+              ...r,
+              ...parsedPostContent,
+            },
+            createdBy: r.written_by || currentUser || 'Admin',
+            created_by_name: r.written_by || currentUser || 'Admin',
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+          };
+        });
         return res.status(200).json({ success: true, type, data: items, items, total: items.length });
       }
 
@@ -1507,8 +1736,8 @@ class ContentController {
       if (type === 'product') {
         await ensureColorSchemaColumns();
         const [rows] = await pool.execute(
-          `SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.default_colour_id, p.colours, p.colour_ids, p.url_slug, p.status, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE (p.id = ? OR LOWER(p.product) = LOWER(?) OR LOWER(p.pdt_code) = LOWER(?)) AND p.status != 'deleted'`,
-          [numId, cleanIdStr, cleanIdStr]
+          `SELECT p.id, p.org_code, p.parent_id, p.pdt_code, p.product, p.primary_img, p.brand, p.default_colour, p.default_colour_id, p.colours, p.colour_ids, p.url_slug, p.status, info.desc, info.price, info.features, info.specs, info.addl_features, info.pdt_imgs, info.variants, info.acces, info.related_pdts, info.kits FROM tb_pdt_products p LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE (p.id = ? OR LOWER(p.product) = LOWER(?) OR LOWER(p.pdt_code) = LOWER(?)) AND p.status != 'deleted' ORDER BY (CASE WHEN p.id = ? THEN 0 ELSE 1 END) ASC, (CASE WHEN LOWER(TRIM(COALESCE(p.status, ''))) IN ('inactive', 'archived') THEN 1 ELSE 0 END) ASC, p.id DESC LIMIT 1`,
+          [numId, cleanIdStr, cleanIdStr, numId]
         );
         if (rows.length === 0) {
           return res.status(404).json({ success: false, message: `Product #${id} not found` });
@@ -1733,7 +1962,7 @@ class ContentController {
       const rawOrgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
       const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       const cleanType = String(type || '').toLowerCase();
-      const title = cleanType === 'variant'
+      const title = (cleanType === 'variant' || cleanType === 'product')
         ? String(req.body.title ?? req.body.name ?? '').trim()
         : (req.body.title || req.body.name || req.body.page_name || 'Untitled');
       const summary = req.body.summary || req.body.description || null;
@@ -1878,31 +2107,18 @@ class ContentController {
         const descText = payload?.description !== undefined ? (payload.description || '') : (summary || '');
         const urlSlug = payload?.url_slug || payload?.urlSlug || payload?.slug || title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
 
-        let levelPrefix = 'cat';
-        let itemType = 'cat';
-        const rawChoice = String(payload?.type || cleanType).toLowerCase();
+        const itemType = await resolveCategoryLevelForDupCheck(pool, {
+          rawType: payload?.type,
+          cleanType,
+          parentId,
+        });
+        const levelPrefix = itemType;
 
-        if (cleanType === 's2c' || rawChoice === 's2c' || rawChoice === 'sub sub category' || rawChoice === 'subsubcategory') {
-          levelPrefix = 's2c';
-          itemType = 's2c';
-        } else if (cleanType === 'sc' || cleanType === 'subcategory' || rawChoice === 'sc' || rawChoice === 'sub category' || rawChoice === 'subcategory') {
-          levelPrefix = 'sc';
-          itemType = 'sc';
-        } else if (parentId > 0) {
-          try {
-            const [pRows] = await pool.execute('SELECT parent_id FROM tb_pdt_categories WHERE id = ?', [parentId]);
-            if (pRows[0] && pRows[0].parent_id > 0) {
-              levelPrefix = 's2c';
-              itemType = 's2c';
-            } else {
-              levelPrefix = 'sc';
-              itemType = 'sc';
-            }
-          } catch (e) {
-            levelPrefix = 'sc';
-            itemType = 'sc';
-          }
-        }
+        await assertUniqueCategoryName(pool, {
+          orgCode,
+          title,
+          level: itemType,
+        });
 
         const [orderRows] = await pool.execute(
           'SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM tb_pdt_categories'
@@ -1962,7 +2178,12 @@ class ContentController {
         await ensureColorSchemaColumns();
         await ensureProductStatusEnum();
         const parentId = Number(payload?.parent_id || payload?.sub_sub_cat_id || payload?.sub_cat_id || payload?.cat_id) || 1;
-        const pdtCode = String(payload?.productCode || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
+        const rawProductCode = String(payload?.productCode ?? req.body?.productCode ?? payload?.pdt_code ?? '').trim();
+        await assertUniqueProductCode(pool, {
+          orgCode,
+          pdtCode: rawProductCode,
+        });
+        const pdtCode = rawProductCode;
         const primaryImg = payload?.product_image || null;
         const brand = payload?.brand || payload?.product_brand || null;
         const resolvedColorData = await resolveCommonsColorIdsAndNames(orgCode, {
@@ -2036,11 +2257,12 @@ class ContentController {
           recordId: insertId,
           action: 'insert',
           maker: currentUser,
-          message: `Created product "${title}"`,
+          message: `Created product "${title || pdtCode}"`,
           newVal: { ...payload, view },
         });
 
       } else if (type === 'variant') {
+        await ensureVariantCodeAllowsReuse();
         const pdtId = Number(payload?.product_id) || 1;
         const varCode = String(payload?.variantCode || payload?.variant_code || payload?.var_code || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
         const sku = String(payload?.sku || varCode);
@@ -2055,17 +2277,21 @@ class ContentController {
         const [orderRows] = await pool.execute('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM tb_pdt_variants');
         const sortOrder = orderRows[0]?.next_order || 1;
 
+        const insertVariantSql = `INSERT INTO tb_pdt_variants (org_code, pdt_id, var_code, name, colour, price, discount, discount_type, sku, primary_img, imgs, url_slug, sort_order, status, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`;
+        const insertVariantParams = [orgCode, pdtId, varCode, title, colour, price, discount, discountType, sku, primaryImg, imgsStr, urlSlug, sortOrder, status];
         try {
-          const [result] = await pool.execute(
-            `INSERT INTO tb_pdt_variants (org_code, pdt_id, var_code, name, colour, price, discount, discount_type, sku, primary_img, imgs, url_slug, sort_order, status, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-            [orgCode, pdtId, varCode, title, colour, price, discount, discountType, sku, primaryImg, imgsStr, urlSlug, sortOrder, status]
-          );
+          const [result] = await pool.execute(insertVariantSql, insertVariantParams);
           insertId = result.insertId;
         } catch (dbErr) {
           if (dbErr.code === 'ER_DUP_ENTRY') {
-            return res.status(400).json({ success: false, message: `Constraint Failure: Variant Code "${varCode}" or SKU "${sku}" already exists in the system.` });
+            _variantIndexReady = false;
+            await dropVariantUniqueConstraints(pool);
+            _variantIndexReady = true;
+            const [retryRes] = await pool.execute(insertVariantSql, insertVariantParams);
+            insertId = retryRes.insertId;
+          } else {
+            throw dbErr;
           }
-          throw dbErr;
         }
 
         await logAudit({
@@ -2137,7 +2363,7 @@ class ContentController {
                         (cleanType === 'ui_element' || cleanType === 'ui' || cleanType === 'uielements' || cleanType === 'ui-elements') ? 'tb_web_feed' :
                           `tb_cpanel_${cleanType}`;
 
-      const calculatedStatus = await evaluateApprovalRuleAndStatus({ orgCode, type: cleanType, title, insertId, tableName: targetTable, req });
+      const calculatedStatus = await evaluateApprovalRuleAndStatus({ orgCode, type: cleanType, title, insertId, tableName: targetTable, req, action: 'created' });
 
       if (calculatedStatus !== status) {
         if (cleanType === 'category') {
@@ -2182,6 +2408,12 @@ class ContentController {
       });
     } catch (error) {
       console.error('[ContentController.createContent] Error:', error);
+      if (error?.statusCode) {
+        return res.status(error.statusCode).json({
+          success: false,
+          message: error.message,
+        });
+      }
       return res.status(500).json({
         success: false,
         message: 'Failed to create content',
@@ -2206,7 +2438,7 @@ class ContentController {
       const user = extractUserFromReq(req);
       const rawOrgCode = req.body.org_code || req.query.org_code || user?.org_code || req.user?.org_code || null;
       const orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
-      const title = cleanType === 'variant'
+      const title = (cleanType === 'variant' || cleanType === 'product')
         ? String(req.body.title ?? req.body.name ?? '').trim()
         : (req.body.title || req.body.name || 'Untitled');
       const summary = req.body.summary || null;
@@ -2243,7 +2475,54 @@ class ContentController {
         insertId: Number(id),
         tableName: targetTable,
         req,
+        action: isDeactivating ? 'deleted' : 'edited',
+        deleteTargetStatus: isDeactivating ? requestedStatus : null,
       });
+
+      if (isDeactivating && calculatedStatus === 'pending_approval') {
+        if (targetTable === 'tb_pdt_categories' && cleanType === 'subcategory') {
+          const [catMatch] = await pool.execute(`SELECT id FROM tb_pdt_categories WHERE id = ?`, [id]);
+          if (catMatch.length > 0) {
+            await pool.execute(`UPDATE tb_pdt_categories SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+          } else {
+            await pool.execute(`UPDATE tb_pdt_sub_categories SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+          }
+        } else if (targetTable === 'tb_web_feed') {
+          await pool.execute(`UPDATE tb_web_feed SET status = 'pending_approval' WHERE id = ?`, [id]);
+        } else {
+          await pool.execute(`UPDATE ${targetTable} SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        }
+
+        await logAudit({
+          orgCode,
+          tableName: targetTable,
+          recordId: id,
+          action: 'delete_request',
+          maker: currentUser,
+          message: `Requested deactivation/deletion for ${type} ID #${id} "${title}" (pending approval)`,
+        });
+
+        const pendingItem = {
+          id: Number(id),
+          orgCode,
+          type,
+          title,
+          summary,
+          status: 'pending_approval',
+          payload,
+          createdBy: currentUser,
+          created_by_name: currentUser,
+        };
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: `${type} deletion request submitted for approval`,
+          item: pendingItem,
+          data: pendingItem,
+        });
+      }
+
       // Preserve explicit deactivation status when no checker approval is pending
       status = (isDeactivating && calculatedStatus !== 'pending_approval')
         ? requestedStatus
@@ -2473,16 +2752,38 @@ class ContentController {
         const imgUrl = payload?.category_image || payload?.subcategory_image || payload?.img || null;
         const bannerImg = payload?.banner_img || payload?.banner_image || null;
         const catalogId = payload?.catalog_id ? Number(payload.catalog_id) : null;
-        const itemType = payload?.type || (cleanType === 'subcategory' ? 'sub category' : 'category');
-        const parentId = Number(payload?.parent_id || payload?.parent_cat_id || 0);
+        const itemType = payload?.type || oldVal?.type || (cleanType === 'subcategory' ? 'sub category' : 'category');
+        const parentId = Number(payload?.parent_id ?? payload?.parent_cat_id ?? oldVal?.parent_id ?? 0);
         const descText = payload?.description !== undefined ? (payload.description || '') : (summary || '');
         const nextView = payload?.view || req.body?.view || oldVal?.view || 'view';
         const urlSlug = payload?.url_slug !== undefined ? payload.url_slug : (oldVal?.url_slug || null);
+        const isViewToggleOnly = Boolean(req.body?.view !== undefined && oldVal && String(title || '').trim() === String(oldVal.category || '').trim());
+
+        if (!isDeactivating && !isViewToggleOnly) {
+          const dupCheckLevel = await resolveCategoryLevelForDupCheck(pool, {
+            rawType: payload?.type || oldVal?.type,
+            cleanType,
+            parentId,
+          });
+          await assertUniqueCategoryName(pool, {
+            orgCode: oldVal?.org_code || orgCode,
+            title,
+            level: dupCheckLevel,
+            excludeId: id,
+          });
+        }
 
         await pool.execute(
           `UPDATE tb_pdt_categories SET category = ?, type = ?, parent_id = ?, description = ?, img = ?, banner_img = ?, catalog_id = ?, url_slug = ?, status = ?, view = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [title, itemType, parentId, descText, imgUrl, bannerImg, catalogId, urlSlug, status, nextView, id]
         );
+
+        if (['inactive', 'deleted', 'archived'].includes(String(status || '').toLowerCase())) {
+          await cascadeDeactivateCategoryTree(pool, {
+            rootCategoryId: id,
+            nextStatus: status,
+          });
+        }
 
         try {
           const seoTitle = payload?.seo_meta_title || title;
@@ -2549,7 +2850,18 @@ class ContentController {
         } catch (e) { }
 
         const parentId = Number(payload?.parent_id || payload?.sub_sub_cat_id || payload?.sub_cat_id || payload?.cat_id) || 1;
-        const pdtCode = String(payload?.productCode || id);
+        const rawProductCode = String(payload?.productCode ?? req.body?.productCode ?? payload?.pdt_code ?? '').trim();
+        const isViewToggleOnly = Boolean(req.body?.view !== undefined && oldVal && rawProductCode === String(oldVal.pdt_code || '').trim());
+
+        if (!isDeactivating && !isViewToggleOnly) {
+          await assertUniqueProductCode(pool, {
+            orgCode: oldVal?.org_code || orgCode,
+            pdtCode: rawProductCode,
+            excludeId: id,
+          });
+        }
+
+        const pdtCode = rawProductCode || String(oldVal?.pdt_code || id);
         const primaryImg = payload?.product_image || null;
         const brand = payload?.brand || payload?.product_brand || null;
         const resolvedColorData = await resolveCommonsColorIdsAndNames(orgCode, {
@@ -2589,6 +2901,13 @@ class ContentController {
           `UPDATE tb_pdt_product_info SET \`desc\` = ?, price = ?, features = ?, specs = ?, addl_features = ?, pdt_imgs = ?, variants = ?, acces = ?, related_pdts = ?, brand = ?, default_colour = ?, colours = ?, kits = ? WHERE pdt_id = ?`,
           [pdtDesc, pdtPrice, featuresStr, specsStr, addlFeaturesStr, pdtImgsStr, variantsStr, accesStr, relatedPdtsStr, brand, defaultColour, coloursStr, kitsStr, id]
         );
+
+        if (['inactive', 'deleted', 'archived'].includes(String(status || '').toLowerCase())) {
+          await cascadeDeactivateProductVariants(pool, {
+            pdtIds: [id],
+            nextStatus: status,
+          });
+        }
 
         try {
           const seoTitle = String(payload?.seo_meta_title || '').trim();
@@ -2630,12 +2949,13 @@ class ContentController {
           recordId: id,
           action: 'update',
           maker: currentUser,
-          message: `Updated product ID #${id} "${title}"`,
+          message: `Updated product ID #${id} "${title || pdtCode}"`,
           oldVal,
           newVal: payload,
         });
 
       } else if (type === 'variant') {
+        await ensureVariantCodeAllowsReuse();
         let oldVal = null;
         try {
           const [oldVarRows] = await pool.execute(`SELECT * FROM tb_pdt_variants WHERE id = ?`, [id]);
@@ -2653,16 +2973,19 @@ class ContentController {
         const imgsStr = (payload?.other_images || payload?.imgs) ? JSON.stringify(payload.other_images || payload.imgs) : null;
         const urlSlug = payload?.url_slug !== undefined ? (payload.url_slug || payload.variant_slug || payload.variantSlug) : (oldVal?.url_slug || null);
 
+        const updateVariantSql = `UPDATE tb_pdt_variants SET org_code = ?, pdt_id = ?, var_code = ?, name = ?, colour = ?, price = ?, discount = ?, discount_type = ?, sku = ?, primary_img = ?, imgs = ?, url_slug = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`;
+        const updateVariantParams = [orgCode, pdtId, varCode, title, colour, price, discount, discountType, sku, primaryImg, imgsStr, urlSlug, status, id];
         try {
-          await pool.execute(
-            `UPDATE tb_pdt_variants SET org_code = ?, pdt_id = ?, var_code = ?, name = ?, colour = ?, price = ?, discount = ?, discount_type = ?, sku = ?, primary_img = ?, imgs = ?, url_slug = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-            [orgCode, pdtId, varCode, title, colour, price, discount, discountType, sku, primaryImg, imgsStr, urlSlug, status, id]
-          );
+          await pool.execute(updateVariantSql, updateVariantParams);
         } catch (dbErr) {
           if (dbErr.code === 'ER_DUP_ENTRY') {
-            return res.status(400).json({ success: false, message: `Constraint Failure: Variant Code "${varCode}" or SKU "${sku}" belongs to another variant.` });
+            _variantIndexReady = false;
+            await dropVariantUniqueConstraints(pool);
+            _variantIndexReady = true;
+            await pool.execute(updateVariantSql, updateVariantParams);
+          } else {
+            throw dbErr;
           }
-          throw dbErr;
         }
 
         await logAudit({
@@ -2699,10 +3022,12 @@ class ContentController {
         const ogTitle = payload?.og_title || seoTitle;
         const ogDesc = payload?.og_description || seoDesc;
         const schemaType = payload?.schema_type || null;
+        const rawView = req.body?.view ?? payload?.view;
+        const nextView = rawView === 'hide' ? 'hide' : (rawView === 'view' ? 'view' : (oldVal?.view || 'view'));
 
         await pool.execute(
           `UPDATE tb_web_seo SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, route_ext = ?, canonical_url = ?, og_title = ?, og_description = ?, schema_type = ?, status = ?, view = ?, is_page_seo = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, routeExt, canonicalUrl, ogTitle, ogDesc, schemaType, status, view || payload?.view || 'view', id]
+          [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, routeExt, canonicalUrl, ogTitle, ogDesc, schemaType, status, nextView, id]
         );
 
         await logAudit({
@@ -2757,12 +3082,19 @@ class ContentController {
 
       return res.status(200).json({
         success: true,
-        message: `${type} updated successfully`,
+        pendingApproval: status === 'pending_approval',
+        message: status === 'pending_approval' ? `${type} update submitted for approval` : `${type} updated successfully`,
         item,
         data: item,
       });
     } catch (error) {
       console.error('[ContentController.updateContent] Error:', error);
+      if (error?.statusCode) {
+        return res.status(error.statusCode).json({
+          success: false,
+          message: error.message,
+        });
+      }
       return res.status(500).json({
         success: false,
         message: 'Failed to update content',
@@ -2785,43 +3117,163 @@ class ContentController {
       }
 
       const currentUser = await getUserFullName(req);
+      const user = extractUserFromReq(req);
+      let rawOrgCode = req.query?.org_code || req.body?.org_code || user?.org_code || req.user?.org_code || null;
+      let orgCode = rawOrgCode === 'techtrole' ? 'tait' : rawOrgCode;
       let oldVal = null;
+      let resolvedTable = 'tb_web_feed';
+      let itemTitle = `${type} #${id}`;
 
       if (cleanType === 'category') {
+        resolvedTable = 'tb_pdt_categories';
         const [rows] = await pool.execute(`SELECT * FROM tb_pdt_categories WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
-        await pool.execute(`UPDATE tb_pdt_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.category || itemTitle;
+        }
       } else if (cleanType === 'subcategory') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_pdt_sub_categories WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
-        await pool.execute(`UPDATE tb_pdt_sub_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        const [catRows] = await pool.execute(`SELECT * FROM tb_pdt_categories WHERE id = ?`, [id]);
+        if (catRows.length > 0) {
+          resolvedTable = 'tb_pdt_categories';
+          oldVal = catRows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.category || itemTitle;
+        } else {
+          resolvedTable = 'tb_pdt_sub_categories';
+          const [subRows] = await pool.execute(`SELECT * FROM tb_pdt_sub_categories WHERE id = ?`, [id]);
+          if (subRows.length > 0) {
+            oldVal = subRows[0];
+            orgCode = oldVal.org_code || orgCode;
+            itemTitle = oldVal.sub_category || itemTitle;
+          }
+        }
       } else if (cleanType === 'product') {
+        resolvedTable = 'tb_pdt_products';
         const [rows] = await pool.execute(`SELECT * FROM tb_pdt_products WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
-        await pool.execute(`UPDATE tb_pdt_products SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.product || oldVal.pdt_code || itemTitle;
+        }
       } else if (cleanType === 'variant') {
+        resolvedTable = 'tb_pdt_variants';
         const [rows] = await pool.execute(`SELECT * FROM tb_pdt_variants WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.name || oldVal.var_code || itemTitle;
+        }
+      } else if (cleanType === 'blogs' || cleanType === 'blog') {
+        resolvedTable = 'tb_web_blogs';
+        const [rows] = await pool.execute(`SELECT * FROM tb_web_blogs WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.title || itemTitle;
+        }
+      } else if (cleanType === 'careers' || cleanType === 'career') {
+        resolvedTable = 'tb_web_careers';
+        const [rows] = await pool.execute(`SELECT * FROM tb_web_careers WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.title || itemTitle;
+        }
+      } else if (cleanType === 'catalogs' || cleanType === 'catalog') {
+        resolvedTable = 'tb_web_catalogs';
+        const [rows] = await pool.execute(`SELECT * FROM tb_web_catalogs WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.title || itemTitle;
+        }
+      } else if (cleanType === 'seo' || cleanType === 'seo_page' || cleanType === 'seo_pages' || cleanType === 'seopage') {
+        resolvedTable = 'tb_web_seo';
+        const [rows] = await pool.execute(`SELECT * FROM tb_web_seo WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.title || oldVal.route_ext || itemTitle;
+        }
+      } else {
+        resolvedTable = 'tb_web_feed';
+        const [rows] = await pool.execute(`SELECT * FROM tb_web_feed WHERE id = ?`, [id]);
+        if (rows.length > 0) {
+          oldVal = rows[0];
+          orgCode = oldVal.org_code || orgCode;
+          itemTitle = oldVal.title || itemTitle;
+        }
+      }
+
+      const isLocked = await checkPendingApprovalLock(resolvedTable, id);
+      if (isLocked) {
+        return res.status(400).json({
+          success: false,
+          error: 'Record Locked',
+          message: 'This record is currently pending approval and cannot be modified until it is reviewed by a checker.',
+        });
+      }
+
+      const calculatedDeleteStatus = await evaluateApprovalRuleAndStatus({
+        orgCode,
+        type: cleanType,
+        title: itemTitle,
+        insertId: Number(id),
+        tableName: resolvedTable,
+        req,
+        action: 'deleted',
+      });
+
+      if (calculatedDeleteStatus === 'pending_approval') {
+        if (resolvedTable === 'tb_web_feed') {
+          await pool.execute(`UPDATE tb_web_feed SET status = 'pending_approval' WHERE id = ?`, [id]);
+        } else {
+          await pool.execute(`UPDATE ${resolvedTable} SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        }
+
+        await logAudit({
+          orgCode,
+          tableName: resolvedTable,
+          recordId: id,
+          action: 'delete_request',
+          maker: currentUser,
+          message: `Requested deletion of ${type} ID #${id} "${itemTitle}" (pending approval)`,
+          oldVal,
+        });
+
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: `${type} deletion request submitted for approval`,
+        });
+      }
+
+      if (cleanType === 'category') {
+        await pool.execute(`UPDATE tb_pdt_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+      } else if (cleanType === 'subcategory') {
+        if (resolvedTable === 'tb_pdt_categories') {
+          await pool.execute(`UPDATE tb_pdt_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        } else {
+          await pool.execute(`UPDATE tb_pdt_sub_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        }
+        await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+      } else if (cleanType === 'product') {
+        await pool.execute(`UPDATE tb_pdt_products SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        await cascadeDeactivateProductVariants(pool, { pdtIds: [id], nextStatus: 'deleted' });
+      } else if (cleanType === 'variant') {
         await pool.execute(`UPDATE tb_pdt_variants SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else if (cleanType === 'blogs' || cleanType === 'blog') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_blogs WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
         await pool.execute(`UPDATE tb_web_blogs SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else if (cleanType === 'careers' || cleanType === 'career') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_careers WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
         await pool.execute(`UPDATE tb_web_careers SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else if (cleanType === 'catalogs' || cleanType === 'catalog') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_catalogs WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
         await pool.execute(`UPDATE tb_web_catalogs SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else if (cleanType === 'seo' || cleanType === 'seo_page' || cleanType === 'seo_pages' || cleanType === 'seopage') {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_seo WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
         await pool.execute(`UPDATE tb_web_seo SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else {
-        const [rows] = await pool.execute(`SELECT * FROM tb_web_feed WHERE id = ?`, [id]);
-        if (rows.length > 0) oldVal = rows[0];
         await pool.execute(
           `UPDATE tb_web_feed SET status = 'archived' WHERE id = ?`,
           [id]
@@ -2829,8 +3281,8 @@ class ContentController {
       }
 
       await logAudit({
-        orgCode: req.user?.org_code || req.query?.org_code,
-        tableName: cleanType === 'category' ? 'tb_pdt_categories' : cleanType === 'subcategory' ? 'tb_pdt_sub_categories' : cleanType === 'product' ? 'tb_pdt_products' : (cleanType === 'blogs' || cleanType === 'blog') ? 'tb_web_blogs' : (cleanType === 'careers' || cleanType === 'career') ? 'tb_web_careers' : (cleanType === 'catalogs' || cleanType === 'catalog') ? 'tb_web_catalogs' : (cleanType === 'seo' || cleanType === 'seo_page' || cleanType === 'seo_pages' || cleanType === 'seopage') ? 'tb_web_seo' : 'tb_web_feed',
+        orgCode,
+        tableName: resolvedTable,
         recordId: id,
         action: 'delete',
         maker: currentUser,
@@ -2840,6 +3292,7 @@ class ContentController {
 
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: `${type} deleted successfully`,
       });
     } catch (error) {
@@ -3221,6 +3674,7 @@ class ContentController {
             tableName: 'tb_pdt_categories',
             req,
             skipNotification: true,
+            action: existing.length > 0 ? 'edited' : 'created',
           });
           if (catStatus !== 'ready_to_live' && catStatus !== 'live') {
             await pool.execute(`UPDATE tb_pdt_categories SET status = ? WHERE id = ?`, [catStatus, dbCatId]);
@@ -3369,6 +3823,7 @@ class ContentController {
               tableName: 'tb_pdt_products',
               req,
               skipNotification: true,
+              action: existing.length > 0 ? 'edited' : 'created',
             });
             if (pdtStatus !== 'ready_to_live' && pdtStatus !== 'live') {
               await pool.execute(`UPDATE tb_pdt_products SET status = ? WHERE id = ?`, [pdtStatus, pdtId]);
@@ -3544,6 +3999,7 @@ class ContentController {
       }
 
       // 6. Process Variants
+      await ensureVariantCodeAllowsReuse();
       const { rows: varRows, sheet: varSheet } = parseSheet('varients');
       for (const { rowNumber, data } of varRows) {
         totalCount++;
@@ -3569,8 +4025,12 @@ class ContentController {
           }
 
           const [existing] = await pool.execute(
-            `SELECT id FROM tb_pdt_variants WHERE LOWER(var_code) = LOWER(?) OR LOWER(sku) = LOWER(?)`,
-            [varCode, sku]
+            `SELECT id FROM tb_pdt_variants
+             WHERE pdt_id = ?
+               AND (LOWER(var_code) = LOWER(?) OR LOWER(sku) = LOWER(?))
+               AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('inactive', 'deleted', 'archived')
+             LIMIT 1`,
+            [pdtId, varCode, sku]
           );
 
           let varId = 0;
@@ -3596,6 +4056,7 @@ class ContentController {
             tableName: 'tb_pdt_variants',
             req,
             skipNotification: true,
+            action: existing.length > 0 ? 'edited' : 'created',
           });
           if (varStatus !== 'ready_to_live' && varStatus !== 'live') {
             await pool.execute(`UPDATE tb_pdt_variants SET status = ? WHERE id = ?`, [varStatus, varId]);
@@ -3808,16 +4269,31 @@ class ContentController {
             return rPath.includes('career') || rName.includes('career') || rPath.includes('job') || rName.includes('job') || rule.route_id === 14;
           }
           if (itemType.includes('web_notification') || r.table_name === 'tb_web_notifications') {
-            return rPath.includes('web-notification') || rName.includes('web notification');
+            return rPath.includes('web-notification') || rName.includes('web notification') || rPath.includes('notification') || rName.includes('notification');
+          }
+          if (itemType.includes('web_response') || itemType.includes('customer_request') || r.table_name === 'tb_web_contact' || r.table_name === 'tb_web_responses') {
+            return rPath.includes('web-response') || rName.includes('web response') || rPath.includes('customer-request') || rName.includes('customer request') || rPath.includes('response');
+          }
+          if (itemType.includes('approval_rule') || itemType === 'rule' || r.table_name === 'tb_org_rules') {
+            return rPath.includes('approval-rule') || rName.includes('rule') || rule.route_id === 21;
+          }
+          if (itemType.includes('space') || r.table_name === 'tb_web_spaces') {
+            return rPath.includes('space') || rName.includes('space') || rule.route_id === 34;
+          }
+          if (itemType.includes('video') || r.table_name === 'tb_web_videos') {
+            return rPath.includes('video') || rName.includes('video') || rule.route_id === 38;
+          }
+          if (itemType.includes('ui_layout') || itemType.includes('layout') || itemType.includes('testimonial') || r.table_name === 'tb_ui_component_content' || r.table_name === 'tb_web_testimonials') {
+            return rPath.includes('ui-layout') || rPath.includes('layout') || rName.includes('layout') || rule.route_id === 35;
           }
           if (itemType.includes('catalog') || r.table_name === 'tb_web_catalogs') {
-            return rPath.includes('catalog') || rName.includes('catalog') || rule.route_id === 13;
+            return rPath.includes('catalog') || rName.includes('catalog') || rule.route_id === 11 || rule.route_id === 13;
           }
           if (itemType.includes('blog') || r.table_name === 'tb_web_blogs') {
-            return rPath.includes('blog') || rName.includes('blog') || rule.route_id === 12;
+            return rPath.includes('blog') || rName.includes('blog') || rule.route_id === 9 || rule.route_id === 12;
           }
           if (itemType.includes('seo') || r.table_name === 'tb_web_seo') {
-            return rPath.includes('seo') || rName.includes('seo') || rule.route_id === 18;
+            return rPath.includes('seo') || rName.includes('seo') || rule.route_id === 8 || rule.route_id === 18;
           }
           if (itemType.includes('user') || itemType.includes('member') || itemType.includes('account') || r.table_name === 'tb_board_users') {
             return rPath.includes('user') || rName.includes('user') || rPath.includes('account') || rName.includes('account') || rPath.includes('member') || rule.route_id === 16 || rule.route_id === 17;
@@ -3885,16 +4361,34 @@ class ContentController {
       const pdtIds = [];
       const varIds = [];
       const userIds = [];
+      const blogIds = [];
+      const careerIds = [];
+      const catalogIds = [];
+      const seoIds = [];
+      const spaceIds = [];
+      const videoIds = [];
+      const notifIds = [];
+      const uiContentIds = [];
       const feedIds = [];
+      const allRecordIds = [];
 
       for (const r of items) {
         const recId = Number(r.record_id);
         if (!recId) continue;
+        allRecordIds.push(recId);
         if (r.table_name === 'tb_pdt_categories') catIds.push(recId);
         else if (r.table_name === 'tb_pdt_sub_categories') subCatIds.push(recId);
         else if (r.table_name === 'tb_pdt_products') pdtIds.push(recId);
         else if (r.table_name === 'tb_pdt_variants') varIds.push(recId);
         else if (r.table_name === 'tb_board_users') userIds.push(recId);
+        else if (r.table_name === 'tb_web_blogs') blogIds.push(recId);
+        else if (r.table_name === 'tb_web_careers') careerIds.push(recId);
+        else if (r.table_name === 'tb_web_catalogs') catalogIds.push(recId);
+        else if (r.table_name === 'tb_web_seo') seoIds.push(recId);
+        else if (r.table_name === 'tb_web_spaces') spaceIds.push(recId);
+        else if (r.table_name === 'tb_web_videos') videoIds.push(recId);
+        else if (r.table_name === 'tb_web_notifications') notifIds.push(recId);
+        else if (r.table_name === 'tb_ui_component_content') uiContentIds.push(recId);
         else feedIds.push(recId);
       }
 
@@ -3904,26 +4398,81 @@ class ContentController {
         tb_pdt_products: {},
         tb_pdt_variants: {},
         tb_board_users: {},
+        tb_web_blogs: {},
+        tb_web_careers: {},
+        tb_web_catalogs: {},
+        tb_web_seo: {},
+        tb_web_spaces: {},
+        tb_web_videos: {},
+        tb_web_notifications: {},
+        tb_ui_component_content: {},
         tb_web_feed: {},
       };
+      const minApprovalIdByRecord = new Map();
 
       await Promise.all([
+        allRecordIds.length
+          ? pool
+              .query(
+                `SELECT table_name, record_id, MIN(id) AS min_id
+                 FROM tb_org_approvals
+                 WHERE record_id IN (?)
+                 GROUP BY table_name, record_id`,
+                [Array.from(new Set(allRecordIds))]
+              )
+              .then(([r]) =>
+                r.forEach((x) => {
+                  minApprovalIdByRecord.set(`${x.table_name}:${x.record_id}`, Number(x.min_id));
+                })
+              )
+              .catch(() => {})
+          : null,
         catIds.length ? pool.query(`SELECT * FROM tb_pdt_categories WHERE id IN (?)`, [catIds]).then(([r]) => r.forEach(x => { detailsMap.tb_pdt_categories[x.id] = x; })).catch(() => { }) : null,
         subCatIds.length ? pool.query(`SELECT sc.*, c.category as parent_category FROM tb_pdt_sub_categories sc LEFT JOIN tb_pdt_categories c ON sc.cat_id = c.id WHERE sc.id IN (?)`, [subCatIds]).then(([r]) => r.forEach(x => { detailsMap.tb_pdt_sub_categories[x.id] = x; })).catch(() => { }) : null,
         pdtIds.length ? pool.query(`SELECT p.*, c.category as parent_category, info.desc, info.features, info.specs FROM tb_pdt_products p LEFT JOIN tb_pdt_categories c ON p.parent_id = c.id LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id WHERE p.id IN (?)`, [pdtIds]).then(([r]) => r.forEach(x => { detailsMap.tb_pdt_products[x.id] = x; })).catch(() => { }) : null,
         varIds.length ? pool.query(`SELECT v.*, p.product as parent_product FROM tb_pdt_variants v LEFT JOIN tb_pdt_products p ON v.pdt_id = p.id WHERE v.id IN (?)`, [varIds]).then(([r]) => r.forEach(x => { detailsMap.tb_pdt_variants[x.id] = x; })).catch(() => { }) : null,
-        userIds.length ? pool.query(`SELECT id, full_name, email, mobile, role, org_code, status FROM tb_board_users WHERE id IN (?)`, [userIds]).then(([r]) => r.forEach(x => { detailsMap.tb_board_users[x.id] = x; })).catch(() => { }) : null,
+        userIds.length ? pool.query(`SELECT id, full_name, email, mobile, role, org_code, status, created_at, updated_at FROM tb_board_users WHERE id IN (?)`, [userIds]).then(([r]) => r.forEach(x => { detailsMap.tb_board_users[x.id] = x; })).catch(() => { }) : null,
+        blogIds.length ? pool.query(`SELECT * FROM tb_web_blogs WHERE id IN (?)`, [blogIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_blogs[x.id] = x; })).catch(() => { }) : null,
+        careerIds.length ? pool.query(`SELECT * FROM tb_web_careers WHERE id IN (?)`, [careerIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_careers[x.id] = x; })).catch(() => { }) : null,
+        catalogIds.length ? pool.query(`SELECT * FROM tb_web_catalogs WHERE id IN (?)`, [catalogIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_catalogs[x.id] = x; })).catch(() => { }) : null,
+        seoIds.length ? pool.query(`SELECT * FROM tb_web_seo WHERE id IN (?)`, [seoIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_seo[x.id] = x; })).catch(() => { }) : null,
+        spaceIds.length ? pool.query(`SELECT * FROM tb_web_spaces WHERE id IN (?)`, [spaceIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_spaces[x.id] = x; })).catch(() => { }) : null,
+        videoIds.length ? pool.query(`SELECT * FROM tb_web_videos WHERE id IN (?)`, [videoIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_videos[x.id] = x; })).catch(() => { }) : null,
+        notifIds.length ? pool.query(`SELECT * FROM tb_web_notifications WHERE id IN (?)`, [notifIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_notifications[x.id] = x; })).catch(() => { }) : null,
+        uiContentIds.length ? pool.query(`SELECT id, org_code, page_component_id, template_id, status, created_at, updated_at FROM tb_ui_component_content WHERE id IN (?)`, [uiContentIds]).then(([r]) => r.forEach(x => { detailsMap.tb_ui_component_content[x.id] = x; })).catch(() => { }) : null,
         feedIds.length ? pool.query(`SELECT * FROM tb_web_feed WHERE id IN (?)`, [feedIds]).then(([r]) => r.forEach(x => { detailsMap.tb_web_feed[x.id] = x; })).catch(() => { }) : null,
       ]);
 
       const finalItems = items.map((r) => {
         const detailPayload = detailsMap[r.table_name]?.[r.record_id] || {};
+        const msgStr = String(r.message || '').trim();
+        const minPriorId = minApprovalIdByRecord.get(`${r.table_name}:${r.record_id}`);
+        const hasPriorApproval = typeof minPriorId === 'number' && minPriorId < Number(r.id);
+        const createdMs = detailPayload.created_at ? new Date(detailPayload.created_at).getTime() : NaN;
+        const updatedMs = detailPayload.updated_at ? new Date(detailPayload.updated_at).getTime() : NaN;
+        const wasUpdatedAfterCreate =
+          Number.isFinite(createdMs) && Number.isFinite(updatedMs) && updatedMs - createdMs > 5000;
+
+        let changeType = 'created';
+        if (/^deleted\b/i.test(msgStr)) {
+          changeType = 'deleted';
+        } else if (/^edited\b/i.test(msgStr)) {
+          changeType = 'edited';
+        } else if (/^created\b/i.test(msgStr)) {
+          changeType = 'created';
+        } else if (hasPriorApproval || Number(detailPayload.content_version || 1) > 1 || wasUpdatedAfterCreate) {
+          changeType = 'edited';
+        }
+
         return {
           id: r.id,
           recordId: r.record_id,
           type: r.type || (r.table_name === 'tb_board_users' ? 'user' : 'content'),
           contentType: r.type || (r.table_name === 'tb_board_users' ? 'user' : 'content'),
-          title: r.title || detailPayload.full_name || detailPayload.category || detailPayload.sub_category || detailPayload.product || detailPayload.name || 'Untitled',
+          changeType,
+          actionType: changeType,
+          changeLabel: changeType === 'deleted' ? 'Delete Request' : (changeType === 'edited' ? 'Edited' : 'Created New'),
+          title: r.title || detailPayload.full_name || detailPayload.category || detailPayload.sub_category || detailPayload.product || detailPayload.name || detailPayload.title || 'Untitled',
           tableName: r.table_name,
           maker: r.maker_name || 'Maker User',
           createdByRole: 'organization_admin',
@@ -3982,6 +4531,7 @@ class ContentController {
       let targetTable = type === 'category' ? 'tb_pdt_categories' : type === 'subcategory' ? 'tb_pdt_sub_categories' : type === 'product' ? 'tb_pdt_products' : type === 'variant' ? 'tb_pdt_variants' : 'tb_web_feed';
       let targetRecordId = id;
       let itemTitle = 'Item';
+      let apprMessage = '';
 
       if (apprRows.length > 0) {
         const appr = apprRows[0];
@@ -3989,6 +4539,7 @@ class ContentController {
         targetTable = appr.table_name;
         targetRecordId = appr.record_id;
         itemTitle = appr.title || itemTitle;
+        apprMessage = String(appr.message || '').trim();
 
         await pool.execute(
           `UPDATE tb_org_approvals SET approval_status = ?, checker = ?, actioned_at = CURRENT_TIMESTAMP WHERE id = ?`,
@@ -3996,47 +4547,131 @@ class ContentController {
         );
       }
 
-      const finalStatus = (targetTable === 'tb_board_users' || type === 'user')
-        ? (isApproved ? 'active' : 'rejected')
-        : newStatus;
+      const isDeleteApproval = /^deleted\b/i.test(apprMessage);
+      const wantsInactiveDelete = /\bto mark inactive\b/i.test(apprMessage);
 
-      if (targetTable === 'tb_board_users' || type === 'user') {
-        await pool.execute(
-          `UPDATE tb_board_users SET status = ?, isActive = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-          [finalStatus, isApproved ? 1 : 0, targetRecordId]
-        );
-      } else if (targetTable === 'tb_pdt_categories' || type === 'category') {
-        await pool.execute(`UPDATE tb_pdt_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_pdt_sub_categories' || type === 'subcategory') {
-        await pool.execute(`UPDATE tb_pdt_sub_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_pdt_products' || type === 'product') {
-        await pool.execute(`UPDATE tb_pdt_products SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_pdt_variants' || type === 'variant') {
-        await pool.execute(`UPDATE tb_pdt_variants SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_blogs' || type === 'blog' || type === 'blogs') {
-        await pool.execute(`UPDATE tb_web_blogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_careers' || type === 'career' || type === 'careers') {
-        await pool.execute(`UPDATE tb_web_careers SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_catalogs' || type === 'catalog' || type === 'catalogs') {
-        await pool.execute(`UPDATE tb_web_catalogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_spaces' || type === 'space' || type === 'spaces' || type === 'explore_space') {
-        await pool.execute(`UPDATE tb_web_spaces SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_videos' || type === 'video' || type === 'videos') {
-        await pool.execute(`UPDATE tb_web_videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_notifications' || type === 'web_notification' || type === 'web_notifications') {
-        await pool.execute(`UPDATE tb_web_notifications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_web_seo' || type === 'seo' || type === 'seo_page') {
-        await pool.execute(`UPDATE tb_web_seo SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
-      } else if (targetTable === 'tb_ui_component_content' || type === 'ui_layout' || type === 'ui-layout') {
-        const approvedTargetStatus = isApproved ? 'approved' : 'draft';
-        await pool.execute(`UPDATE tb_ui_component_content SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [approvedTargetStatus, targetRecordId]);
-        const [contentRows] = await pool.execute(`SELECT page_component_id FROM tb_ui_component_content WHERE id = ?`, [targetRecordId]);
-        if (contentRows.length > 0) {
-          const pcId = contentRows[0].page_component_id;
-          await pool.execute(`UPDATE tb_ui_page_components SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [approvedTargetStatus, pcId]);
+      let finalStatus = newStatus;
+      if (isDeleteApproval) {
+        if (isApproved) {
+          if (targetTable === 'tb_board_users' || type === 'user') {
+            finalStatus = 'deleted';
+            await pool.execute(
+              `UPDATE tb_board_users SET status = 'deleted', isActive = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+              [targetRecordId]
+            );
+          } else if (targetTable === 'tb_pdt_categories' || type === 'category') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_pdt_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cascadeDeactivateCategoryTree(pool, { rootCategoryId: targetRecordId, nextStatus: finalStatus });
+          } else if (targetTable === 'tb_pdt_sub_categories' || type === 'subcategory') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_pdt_sub_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cascadeDeactivateCategoryTree(pool, { rootCategoryId: targetRecordId, nextStatus: finalStatus });
+          } else if (targetTable === 'tb_pdt_products' || type === 'product') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_pdt_products SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cascadeDeactivateProductVariants(pool, { pdtIds: [targetRecordId], nextStatus: finalStatus });
+          } else if (targetTable === 'tb_pdt_variants' || type === 'variant') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_pdt_variants SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_blogs' || type === 'blog' || type === 'blogs') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
+            await pool.execute(`UPDATE tb_web_blogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_careers' || type === 'career' || type === 'careers') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
+            await pool.execute(`UPDATE tb_web_careers SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_catalogs' || type === 'catalog' || type === 'catalogs') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
+            await pool.execute(`UPDATE tb_web_catalogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_spaces' || type === 'space' || type === 'spaces' || type === 'explore_space') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_web_spaces SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_videos' || type === 'video' || type === 'videos') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_web_videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_notifications' || type === 'web_notification' || type === 'web_notifications') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
+            await pool.execute(`UPDATE tb_web_notifications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_seo' || type === 'seo' || type === 'seo_page') {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
+            await pool.execute(`UPDATE tb_web_seo SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+          } else if (targetTable === 'tb_web_testimonials') {
+            finalStatus = 'deleted';
+            await pool.execute(`UPDATE tb_web_testimonials SET status = 'deleted' WHERE id = ?`, [targetRecordId]);
+          } else if (targetTable === 'tb_web_contact') {
+            finalStatus = 'deleted';
+            await pool.execute(`DELETE FROM tb_web_contact WHERE id = ?`, [targetRecordId]);
+          } else if (targetTable === 'tb_org_rules') {
+            finalStatus = 'deleted';
+            await pool.execute(`DELETE FROM tb_org_rules WHERE id = ?`, [targetRecordId]);
+          } else if (['tb_pdt_commons_colors', 'tb_pdt_commons_kits', 'tb_pdt_commons_brands'].includes(targetTable)) {
+            finalStatus = 'deleted';
+            await pool.execute(`DELETE FROM ${targetTable} WHERE id = ?`, [targetRecordId]);
+          } else {
+            finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
+            await pool.execute(`UPDATE tb_web_feed SET status = ? WHERE id = ?`, [finalStatus, targetRecordId]);
+          }
+        } else {
+          // Deletion rejected: restore item back to active / ready_to_live
+          if (targetTable === 'tb_board_users' || type === 'user') {
+            finalStatus = 'active';
+            await pool.execute(`UPDATE tb_board_users SET status = 'active', isActive = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [targetRecordId]);
+          } else if (targetTable === 'tb_web_contact') {
+            finalStatus = 'new';
+            await pool.execute(`UPDATE tb_web_contact SET status = 'new' WHERE id = ?`, [targetRecordId]);
+          } else if (['tb_web_testimonials', 'tb_org_rules', 'tb_pdt_commons_colors', 'tb_pdt_commons_kits', 'tb_pdt_commons_brands'].includes(targetTable)) {
+            finalStatus = 'active';
+          } else if (targetTable === 'tb_web_feed') {
+            finalStatus = 'ready_to_live';
+            await pool.execute(`UPDATE tb_web_feed SET status = 'ready_to_live' WHERE id = ?`, [targetRecordId]);
+          } else {
+            finalStatus = 'ready_to_live';
+            await pool.execute(`UPDATE ${targetTable} SET status = 'ready_to_live', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [targetRecordId]);
+          }
         }
       } else {
-        await pool.execute(`UPDATE tb_web_feed SET status = ? WHERE id = ?`, [newStatus, targetRecordId]);
+        finalStatus = (targetTable === 'tb_board_users' || type === 'user')
+          ? (isApproved ? 'active' : 'draft')
+          : newStatus;
+
+        if (targetTable === 'tb_board_users' || type === 'user') {
+          await pool.execute(
+            `UPDATE tb_board_users SET status = ?, isActive = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [finalStatus, isApproved ? 1 : 0, targetRecordId]
+          );
+        } else if (targetTable === 'tb_pdt_categories' || type === 'category') {
+          await pool.execute(`UPDATE tb_pdt_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_pdt_sub_categories' || type === 'subcategory') {
+          await pool.execute(`UPDATE tb_pdt_sub_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_pdt_products' || type === 'product') {
+          await pool.execute(`UPDATE tb_pdt_products SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_pdt_variants' || type === 'variant') {
+          await pool.execute(`UPDATE tb_pdt_variants SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_blogs' || type === 'blog' || type === 'blogs') {
+          await pool.execute(`UPDATE tb_web_blogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_careers' || type === 'career' || type === 'careers') {
+          await pool.execute(`UPDATE tb_web_careers SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_catalogs' || type === 'catalog' || type === 'catalogs') {
+          await pool.execute(`UPDATE tb_web_catalogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_spaces' || type === 'space' || type === 'spaces' || type === 'explore_space') {
+          await pool.execute(`UPDATE tb_web_spaces SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_videos' || type === 'video' || type === 'videos') {
+          await pool.execute(`UPDATE tb_web_videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_notifications' || type === 'web_notification' || type === 'web_notifications') {
+          await pool.execute(`UPDATE tb_web_notifications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_web_seo' || type === 'seo' || type === 'seo_page') {
+          await pool.execute(`UPDATE tb_web_seo SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newStatus, targetRecordId]);
+        } else if (targetTable === 'tb_ui_component_content' || type === 'ui_layout' || type === 'ui-layout') {
+          const approvedTargetStatus = isApproved ? 'approved' : 'draft';
+          await pool.execute(`UPDATE tb_ui_component_content SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [approvedTargetStatus, targetRecordId]);
+          const [contentRows] = await pool.execute(`SELECT page_component_id FROM tb_ui_component_content WHERE id = ?`, [targetRecordId]);
+          if (contentRows.length > 0) {
+            const pcId = contentRows[0].page_component_id;
+            await pool.execute(`UPDATE tb_ui_page_components SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [approvedTargetStatus, pcId]);
+          }
+        } else {
+          await pool.execute(`UPDATE tb_web_feed SET status = ? WHERE id = ?`, [newStatus, targetRecordId]);
+        }
       }
 
       if (makerId > 0) {
@@ -4359,6 +4994,21 @@ class ContentController {
   async deleteCommonsColor(req, res) {
     try {
       const { id } = req.params;
+      const [rows] = await pool.execute('SELECT id, org_code, name FROM tb_pdt_commons_colors WHERE id = ? LIMIT 1', [id]);
+      const row = rows[0];
+      const orgCode = row?.org_code || req.user?.org_code || req.query?.org_code || 'taiton';
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode,
+        type: 'product',
+        title: row?.name || `Color #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_pdt_commons_colors',
+        req,
+        action: 'deleted',
+      });
+      if (approvalStatus === 'pending_approval') {
+        return res.status(200).json({ success: true, pendingApproval: true, status: 'pending_approval', message: 'Commons color deletion submitted for approval' });
+      }
       await pool.execute('DELETE FROM tb_pdt_commons_colors WHERE id = ?', [id]);
       return res.status(200).json({ success: true, message: 'Commons color deleted successfully' });
     } catch (error) {
@@ -4427,6 +5077,21 @@ class ContentController {
   async deleteCommonsKit(req, res) {
     try {
       const { id } = req.params;
+      const [rows] = await pool.execute('SELECT id, org_code, name FROM tb_pdt_commons_kits WHERE id = ? LIMIT 1', [id]);
+      const row = rows[0];
+      const orgCode = row?.org_code || req.user?.org_code || req.query?.org_code || 'taiton';
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode,
+        type: 'product',
+        title: row?.name || `Key #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_pdt_commons_kits',
+        req,
+        action: 'deleted',
+      });
+      if (approvalStatus === 'pending_approval') {
+        return res.status(200).json({ success: true, pendingApproval: true, status: 'pending_approval', message: 'Commons key deletion submitted for approval' });
+      }
       await pool.execute('DELETE FROM tb_pdt_commons_kits WHERE id = ?', [id]);
       return res.status(200).json({ success: true, message: 'Commons kit deleted successfully' });
     } catch (error) {
@@ -4493,6 +5158,21 @@ class ContentController {
   async deleteCommonsBrand(req, res) {
     try {
       const { id } = req.params;
+      const [rows] = await pool.execute('SELECT id, org_code, name FROM tb_pdt_commons_brands WHERE id = ? LIMIT 1', [id]);
+      const row = rows[0];
+      const orgCode = row?.org_code || req.user?.org_code || req.query?.org_code || 'taiton';
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode,
+        type: 'product',
+        title: row?.name || `Brand #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_pdt_commons_brands',
+        req,
+        action: 'deleted',
+      });
+      if (approvalStatus === 'pending_approval') {
+        return res.status(200).json({ success: true, pendingApproval: true, status: 'pending_approval', message: 'Commons brand deletion submitted for approval' });
+      }
       await pool.execute('DELETE FROM tb_pdt_commons_brands WHERE id = ?', [id]);
       return res.status(200).json({ success: true, message: 'Commons brand deleted successfully' });
     } catch (error) {

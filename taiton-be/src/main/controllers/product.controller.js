@@ -114,6 +114,50 @@ class ProductController {
     try {
       const { id } = req.params;
       const orgCode = req.user?.org_code || req.query.org_code || req.body?.org_code || null;
+      const { pool } = require('../../resources/connection');
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, product, pdt_code, status FROM tb_pdt_products WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      const pdt = rows[0];
+      if (!pdt) {
+        return res.status(404).json({
+          success: false,
+          message: `Product with ID ${id} not found`,
+        });
+      }
+      if (pdt.status === 'pending_approval') {
+        return res.status(400).json({
+          success: false,
+          error: 'Record Locked',
+          message: 'This product is currently pending approval.',
+        });
+      }
+
+      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode: pdt.org_code || orgCode || 'taiton',
+        type: 'product',
+        title: pdt.product || pdt.pdt_code || `Product #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_pdt_products',
+        req,
+        action: 'deleted',
+      });
+
+      if (approvalStatus === 'pending_approval') {
+        await pool.execute(
+          `UPDATE tb_pdt_products SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [id]
+        );
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: `Product "${pdt.product || pdt.pdt_code || `#${id}`}" deletion submitted for approval`,
+        });
+      }
+
       const deleted = await productService.deleteProduct(id, orgCode);
       if (!deleted) {
         return res.status(404).json({
@@ -123,6 +167,7 @@ class ProductController {
       }
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: 'Product archived successfully',
       });
     } catch (error) {

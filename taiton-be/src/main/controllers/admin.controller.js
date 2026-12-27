@@ -231,9 +231,51 @@ class AdminController {
   async deleteActor(req, res) {
     try {
       const { id } = req.params;
-      await pool.execute(`UPDATE tb_board_users SET status = 'deleted' WHERE id = ?`, [id]);
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, full_name, email, status FROM tb_board_users WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      const actor = rows[0];
+      if (!actor) {
+        return res.status(404).json({ success: false, message: `User #${id} not found` });
+      }
+      if (actor.status === 'pending_approval') {
+        return res.status(400).json({
+          success: false,
+          error: 'Record Locked',
+          message: 'This user account is currently pending approval.',
+        });
+      }
+
+      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const targetOrg = actor.org_code || req.user?.org_code || req.query?.org_code || 'taiton';
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode: targetOrg,
+        type: 'user',
+        title: `${actor.full_name || 'User'} (${actor.email || id})`,
+        insertId: Number(id),
+        tableName: 'tb_board_users',
+        req,
+        action: 'deleted',
+      });
+
+      if (approvalStatus === 'pending_approval') {
+        await pool.execute(
+          `UPDATE tb_board_users SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [id]
+        );
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: `User "${actor.email}" deletion submitted for approval`,
+        });
+      }
+
+      await pool.execute(`UPDATE tb_board_users SET status = 'deleted', isActive = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: 'Actor deleted successfully',
       });
     } catch (err) {

@@ -51,7 +51,7 @@ function normalizeRole(r) {
   return s;
 }
 
-async function evaluateWebNotificationApprovalRule({ orgCode, title, insertId, req }) {
+async function evaluateWebNotificationApprovalRule({ orgCode, title, insertId, req, action = 'created' }) {
   try {
     const user = extractUserFromReq(req);
     const userRole = user?.role || user?.roleCode || user?.role_code || 'organization_admin';
@@ -113,10 +113,13 @@ async function evaluateWebNotificationApprovalRule({ orgCode, title, insertId, r
       return 'ready_to_live';
     }
 
+    const actionVerb = String(action || '').toLowerCase() === 'edited' ? 'Edited' : 'Created';
+    const notifAction = actionVerb === 'Edited' ? 'edited' : 'created';
+
     await pool.execute(
       `INSERT INTO tb_org_approvals (org_code, table_name, type, title, record_id, maker, maker_name, message, approval_status)
        VALUES (?, 'tb_web_notifications', 'web_notification', ?, ?, ?, ?, ?, 'pending')`,
-      [orgCode, title, insertId, userId, userName, `Submitted notification "${title}" for approval`]
+      [orgCode, title, insertId, userId, userName, `${actionVerb} notification "${title}" and submitted for approval`]
     );
 
     if (allCheckerRoles.length > 0) {
@@ -131,7 +134,7 @@ async function evaluateWebNotificationApprovalRule({ orgCode, title, insertId, r
           [orgCode, ...allCheckerTerms]
         );
 
-        const notifMsg = `Approval required: ${userName} (${userRole}) submitted web notification "${title}" for approval.`;
+        const notifMsg = `Approval required: ${userName} (${userRole}) ${notifAction} web notification "${title}" for approval.`;
         for (const u of checkerUsers) {
           if (Number(u.id) !== Number(userId)) {
             await pool.execute(
@@ -273,7 +276,7 @@ class WebNotificationsController {
 
       const finalStatus = requestedStatus === 'draft'
         ? 'draft'
-        : await evaluateWebNotificationApprovalRule({ orgCode, title, insertId: created.id, req });
+        : await evaluateWebNotificationApprovalRule({ orgCode, title, insertId: created.id, req, action: 'created' });
 
       if (finalStatus !== requestedStatus) {
         await pool.execute(`UPDATE tb_web_notifications SET status = ? WHERE id = ?`, [finalStatus, created.id]);
@@ -327,6 +330,7 @@ class WebNotificationsController {
           title: nextTitle,
           insertId: Number(id),
           req,
+          action: 'edited',
         });
       }
 
@@ -367,6 +371,42 @@ class WebNotificationsController {
       const { id } = req.params;
       const user = extractUserFromReq(req);
       const orgCode = req.query.org_code || user?.org_code || req.user?.org_code || 'taiton';
+      const existing = await webNotificationsService.getNotificationById(id, orgCode);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: `Web Notification #${id} not found` });
+      }
+      if (existing.status === 'pending_approval') {
+        return res.status(400).json({
+          success: false,
+          error: 'Record Locked',
+          message: 'This notification is currently pending approval and cannot be modified until reviewed by a checker.',
+        });
+      }
+
+      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const approvalStatus = await evaluateApprovalRuleAndStatus({
+        orgCode: existing.org_code || orgCode,
+        type: 'web_notification',
+        title: existing.title || `Notification #${id}`,
+        insertId: Number(id),
+        tableName: 'tb_web_notifications',
+        req,
+        action: 'deleted',
+      });
+
+      if (approvalStatus === 'pending_approval') {
+        await pool.execute(
+          `UPDATE tb_web_notifications SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [id]
+        );
+        return res.status(200).json({
+          success: true,
+          pendingApproval: true,
+          status: 'pending_approval',
+          message: `Notification "${existing.title || `#${id}`}" deletion submitted for approval`,
+        });
+      }
+
       const userName = await getUserFullName(req);
 
       await webNotificationsService.deleteNotification(id, orgCode, {
@@ -376,6 +416,7 @@ class WebNotificationsController {
 
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: `Web Notification #${id} deleted successfully`,
       });
     } catch (error) {

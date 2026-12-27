@@ -228,9 +228,48 @@ class UserController {
   async deleteUser(req, res) {
     try {
       const { id } = req.params;
+      const { pool } = require('../../resources/connection');
+      const [rows] = await pool.execute(
+        `SELECT id, org_code, full_name, email, status FROM tb_board_users WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      const targetUser = rows[0];
+      if (targetUser) {
+        if (targetUser.status === 'pending_approval') {
+          return res.status(400).json({
+            success: false,
+            error: 'Record Locked',
+            message: 'This user account is currently pending approval.',
+          });
+        }
+        const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+        const approvalStatus = await evaluateApprovalRuleAndStatus({
+          orgCode: targetUser.org_code || req.user?.org_code || 'taiton',
+          type: 'user',
+          title: `${targetUser.full_name || 'User'} (${targetUser.email || id})`,
+          insertId: Number(id),
+          tableName: 'tb_board_users',
+          req,
+          action: 'deleted',
+        });
+        if (approvalStatus === 'pending_approval') {
+          await pool.execute(
+            `UPDATE tb_board_users SET status = 'pending_approval', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+            [id]
+          );
+          return res.status(200).json({
+            success: true,
+            pendingApproval: true,
+            status: 'pending_approval',
+            message: `User "${targetUser.email}" deletion submitted for approval`,
+          });
+        }
+      }
+
       await userService.deleteUser(id);
       return res.status(200).json({
         success: true,
+        pendingApproval: false,
         message: `User with ID ${id} deleted successfully`,
       });
     } catch (error) {
