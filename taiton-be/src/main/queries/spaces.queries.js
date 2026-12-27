@@ -21,15 +21,22 @@ const SPACES_QUERIES = {
   GET_HOTSPOTS_BY_SPACE_ID: `
     SELECT h.id, h.space_id, h.product_id, h.product_code, h.x_pos, h.y_pos, h.label, h.sort_order,
            h.created_at, h.updated_at,
+           p.id AS resolved_pdt_id,
            p.product AS product_name,
            p.primary_img AS product_img,
            p.pdt_code,
+           p.default_colour AS product_default_colour,
+           p.default_colour_id,
+           p.colours AS product_colours,
+           p.colour_ids,
            p.status AS product_status,
            info.desc AS product_desc,
            info.features AS product_features,
            info.specs AS product_specifications,
            info.pdt_imgs AS other_images,
-           info.variants AS product_variants
+           info.variants AS product_variants,
+           info.default_colour AS info_default_colour,
+           info.colours AS info_colours
     FROM tb_web_space_hotspots h
     LEFT JOIN tb_pdt_products p ON (h.product_id = p.id OR (h.product_code IS NOT NULL AND p.pdt_code COLLATE utf8mb4_general_ci = h.product_code COLLATE utf8mb4_general_ci))
     LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id

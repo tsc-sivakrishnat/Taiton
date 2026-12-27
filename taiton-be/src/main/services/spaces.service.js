@@ -12,6 +12,156 @@ function safeJsonParse(val, fallback) {
   }
 }
 
+async function loadHotspotProductEnrichment(hotspotRows = []) {
+  const pdtIds = [...new Set(
+    hotspotRows
+      .map((h) => Number(h.resolved_pdt_id || h.product_id || 0))
+      .filter((id) => !isNaN(id) && id > 0)
+  )];
+  const [variantRows, colorRows] = await Promise.all([
+    pdtIds.length > 0
+      ? pool.query(
+          `SELECT id, pdt_id, var_code AS code, name, colour, price, sku, primary_img AS image, imgs, status, sort_order
+           FROM tb_pdt_variants
+           WHERE pdt_id IN (?) AND (status IS NULL OR TRIM(status) = '' OR LOWER(TRIM(status)) NOT IN ('deleted', 'inactive', 'archived'))
+           ORDER BY sort_order ASC, id ASC`,
+          [pdtIds]
+        ).then(([r]) => r).catch(() => [])
+      : Promise.resolve([]),
+    pool.query(`SELECT id, name, hex_code, image_url FROM tb_pdt_commons_colors`).then(([r]) => r).catch(() => []),
+  ]);
+
+  const colorById = {};
+  const colorByName = {};
+  for (const c of colorRows || []) {
+    const meta = {
+      id: c.id,
+      name: String(c.name || '').trim(),
+      hexCode: c.hex_code || '',
+      colorImage: c.image_url || '',
+    };
+    if (c.id) colorById[Number(c.id)] = meta;
+    if (meta.name) colorByName[meta.name.toLowerCase()] = meta;
+  }
+
+  const variantsByPdt = new Map();
+  for (const v of variantRows || []) {
+    const pid = Number(v.pdt_id);
+    if (!variantsByPdt.has(pid)) variantsByPdt.set(pid, []);
+    variantsByPdt.get(pid).push(v);
+  }
+
+  return { colorById, colorByName, variantsByPdt };
+}
+
+function mapHotspotRecord(h, enrichment = {}) {
+  const { colorById = {}, colorByName = {}, variantsByPdt = new Map() } = enrichment;
+  const pdtId = Number(h.resolved_pdt_id || h.product_id || 0);
+  const dbVariants = pdtId > 0 ? (variantsByPdt.get(pdtId) || []) : [];
+  const infoVariants = safeJsonParse(h.product_variants, []);
+
+  const rawColourIds = safeJsonParse(h.colour_ids, []);
+  const rawColourNames = safeJsonParse(h.product_colours || h.info_colours, []);
+  const colorSwatches = [];
+  const colours = [];
+  const seenCol = new Set();
+
+  if (Array.isArray(rawColourIds)) {
+    for (const cid of rawColourIds) {
+      const meta = colorById[Number(cid)];
+      if (meta?.name && !seenCol.has(meta.name.toLowerCase())) {
+        seenCol.add(meta.name.toLowerCase());
+        colours.push(meta.name);
+        colorSwatches.push({ id: meta.id, name: meta.name, hexCode: meta.hexCode, imageUrl: meta.colorImage });
+      }
+    }
+  }
+  if (Array.isArray(rawColourNames)) {
+    for (const cname of rawColourNames) {
+      const clean = String(cname || '').trim();
+      if (!clean) continue;
+      const meta = colorByName[clean.toLowerCase()] || {};
+      const finalName = meta.name || clean;
+      if (!seenCol.has(finalName.toLowerCase())) {
+        seenCol.add(finalName.toLowerCase());
+        colours.push(finalName);
+        colorSwatches.push({ id: meta.id || null, name: finalName, hexCode: meta.hexCode || '', imageUrl: meta.colorImage || '' });
+      }
+    }
+  }
+
+  let defaultColour = h.product_default_colour || h.info_default_colour || '';
+  if (h.default_colour_id && colorById[Number(h.default_colour_id)]?.name) {
+    defaultColour = colorById[Number(h.default_colour_id)].name;
+  } else if (defaultColour && colorByName[String(defaultColour).trim().toLowerCase()]?.name) {
+    defaultColour = colorByName[String(defaultColour).trim().toLowerCase()].name;
+  }
+  const fallbackCol = defaultColour || (colours.length === 1 ? colours[0] : '');
+
+  const variants = dbVariants.length > 0
+    ? dbVariants.map((v) => {
+        const parsedImgs = safeJsonParse(v.imgs, []);
+        const imgs = Array.isArray(parsedImgs) ? parsedImgs.filter((x) => typeof x === 'string' && x.trim()) : [];
+        const rawCol = String(v.colour || '').trim() || fallbackCol;
+        const meta = colorByName[rawCol.toLowerCase()] || {};
+        return {
+          id: v.id,
+          code: v.code || '',
+          name: v.name || '',
+          colour: meta.name || rawCol,
+          color: meta.name || rawCol || v.name || '',
+          sku: v.sku || '',
+          image: v.image || '',
+          imgs,
+          hexCode: meta.hexCode || '',
+          colorImage: meta.colorImage || '',
+        };
+      })
+    : (Array.isArray(infoVariants) ? infoVariants.map((v, idx) => {
+        const rawCol = String(v.colour || v.color || '').trim() || fallbackCol;
+        const meta = colorByName[rawCol.toLowerCase()] || {};
+        return {
+          id: idx + 1,
+          code: v.sku || '',
+          name: v.name || v.variantName || '',
+          colour: meta.name || rawCol,
+          color: meta.name || rawCol || v.name || '',
+          sku: v.sku || '',
+          image: v.image || v.variantDisplay || '',
+          imgs: Array.isArray(v.imgs) ? v.imgs : [],
+          hexCode: v.hexCode || v.hex_code || meta.hexCode || '',
+          colorImage: meta.colorImage || '',
+        };
+      }) : []);
+
+  const otherImages = safeJsonParse(h.other_images, []);
+  return {
+    id: h.id,
+    space_id: h.space_id,
+    product_id: h.resolved_pdt_id || h.product_id,
+    product_code: h.product_code || h.pdt_code || '',
+    x: Number(h.x_pos),
+    y: Number(h.y_pos),
+    x_pos: Number(h.x_pos),
+    y_pos: Number(h.y_pos),
+    label: h.product_code || h.pdt_code || h.label || h.product_name || '',
+    product: (h.product_name || h.pdt_code || h.product_code) ? {
+      id: h.resolved_pdt_id || h.product_id,
+      name: h.product_name || h.pdt_code || h.product_code || '',
+      code: h.pdt_code || h.product_code || '',
+      image: h.product_img || '',
+      other_images: Array.isArray(otherImages) ? otherImages.filter(Boolean) : [],
+      defaultColour,
+      colours,
+      colorSwatches,
+      description: h.product_desc || '',
+      features: safeJsonParse(h.product_features, null),
+      specifications: safeJsonParse(h.product_specifications, null),
+      variants,
+    } : null,
+  };
+}
+
 class SpacesService {
   /**
    * Get all explore spaces for an organization
@@ -47,14 +197,22 @@ class SpacesService {
     if (spaceIds.length > 0) {
       const placeholders = spaceIds.map(() => '?').join(',');
       const [hRows] = await pool.execute(
-        `SELECT h.*, 
+        `SELECT h.*,
+                p.id AS resolved_pdt_id,
                 p.product AS product_name, 
                 p.primary_img AS product_img, 
                 p.pdt_code,
+                p.default_colour AS product_default_colour,
+                p.default_colour_id,
+                p.colours AS product_colours,
+                p.colour_ids,
                 info.desc AS product_desc,
                 info.features AS product_features,
                 info.specs AS product_specifications,
-                info.variants AS product_variants
+                info.pdt_imgs AS other_images,
+                info.variants AS product_variants,
+                info.default_colour AS info_default_colour,
+                info.colours AS info_colours
          FROM tb_web_space_hotspots h
          LEFT JOIN tb_pdt_products p ON (h.product_id = p.id OR (h.product_code IS NOT NULL AND p.pdt_code = h.product_code))
          LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id
@@ -65,32 +223,13 @@ class SpacesService {
       allHotspots = hRows;
     }
 
+    const enrichment = await loadHotspotProductEnrichment(allHotspots);
     const hotspotsBySpace = {};
     for (const h of allHotspots) {
       if (!hotspotsBySpace[h.space_id]) {
         hotspotsBySpace[h.space_id] = [];
       }
-      hotspotsBySpace[h.space_id].push({
-        id: h.id,
-        space_id: h.space_id,
-        product_id: h.product_id,
-        product_code: h.product_code || h.pdt_code || '',
-        x: Number(h.x_pos),
-        y: Number(h.y_pos),
-        x_pos: Number(h.x_pos),
-        y_pos: Number(h.y_pos),
-        label: h.label || h.product_name || '',
-        product: h.product_name ? {
-          id: h.product_id,
-          name: h.product_name,
-          code: h.pdt_code || h.product_code,
-          image: h.product_img,
-          description: h.product_desc,
-          features: safeJsonParse(h.product_features, null),
-          specifications: safeJsonParse(h.product_specifications, null),
-          variants: safeJsonParse(h.product_variants, []),
-        } : null,
-      });
+      hotspotsBySpace[h.space_id].push(mapHotspotRecord(h, enrichment));
     }
 
     return rows.map((s) => ({
@@ -109,28 +248,8 @@ class SpacesService {
 
     const space = rows[0];
     const [hotspots] = await pool.execute(SPACES_QUERIES.GET_HOTSPOTS_BY_SPACE_ID, [id]);
-
-    space.hotspots = hotspots.map((h) => ({
-      id: h.id,
-      space_id: h.space_id,
-      product_id: h.product_id,
-      product_code: h.product_code || h.pdt_code || '',
-      x: Number(h.x_pos),
-      y: Number(h.y_pos),
-      x_pos: Number(h.x_pos),
-      y_pos: Number(h.y_pos),
-      label: h.label || h.product_name || '',
-      product: h.product_name ? {
-        id: h.product_id,
-        name: h.product_name,
-        code: h.pdt_code || h.product_code,
-        image: h.product_img,
-        description: h.product_desc,
-        features: safeJsonParse(h.product_features, null),
-        specifications: safeJsonParse(h.product_specifications, null),
-        variants: safeJsonParse(h.product_variants, []),
-      } : null,
-    }));
+    const enrichment = await loadHotspotProductEnrichment(hotspots);
+    space.hotspots = hotspots.map((h) => mapHotspotRecord(h, enrichment));
 
     return space;
   }
@@ -404,24 +523,8 @@ class SpacesService {
 
     for (const space of spaces) {
       const [hotspots] = await pool.execute(SPACES_QUERIES.GET_HOTSPOTS_BY_SPACE_ID, [space.id]);
-      space.hotspots = hotspots.map((h) => ({
-        id: h.id,
-        product_id: h.product_id,
-        product_code: h.product_code || h.pdt_code,
-        x: Number(h.x_pos),
-        y: Number(h.y_pos),
-        label: h.label || h.product_name,
-        product: h.product_name ? {
-          id: h.product_id,
-          name: h.product_name,
-          code: h.pdt_code || h.product_code,
-          image: h.product_img,
-          description: h.product_desc,
-          features: safeJsonParse(h.product_features, null),
-          specifications: safeJsonParse(h.product_specifications, null),
-          variants: safeJsonParse(h.product_variants, []),
-        } : null,
-      }));
+      const enrichment = await loadHotspotProductEnrichment(hotspots);
+      space.hotspots = hotspots.map((h) => mapHotspotRecord(h, enrichment));
     }
 
     return spaces;
