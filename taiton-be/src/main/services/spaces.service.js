@@ -214,8 +214,12 @@ class SpacesService {
                 info.default_colour AS info_default_colour,
                 info.colours AS info_colours
          FROM tb_web_space_hotspots h
-         LEFT JOIN tb_pdt_products p ON (h.product_id = p.id OR (h.product_code IS NOT NULL AND p.pdt_code = h.product_code))
-         LEFT JOIN tb_pdt_product_info info ON p.id = info.pdt_id
+         LEFT JOIN tb_pdt_products p ON p.id = COALESCE(
+           (SELECT p1.id FROM tb_pdt_products p1 WHERE h.product_id IS NOT NULL AND h.product_id > 0 AND p1.id = h.product_id AND p1.status != 'deleted' LIMIT 1),
+           (SELECT p2.id FROM tb_pdt_products p2 WHERE h.product_code IS NOT NULL AND h.product_code != '' AND p2.pdt_code COLLATE utf8mb4_general_ci = h.product_code COLLATE utf8mb4_general_ci AND p2.status != 'deleted' ORDER BY CASE LOWER(TRIM(p2.status)) WHEN 'live' THEN 1 WHEN 'ready_to_live' THEN 2 WHEN 'approved' THEN 3 WHEN 'draft' THEN 4 WHEN 'inactive' THEN 5 ELSE 99 END ASC, p2.id DESC LIMIT 1),
+           NULLIF(h.product_id, 0)
+         )
+         LEFT JOIN tb_pdt_product_info info ON info.id = (SELECT MAX(pi2.id) FROM tb_pdt_product_info pi2 WHERE pi2.pdt_id = p.id)
          WHERE h.space_id IN (${placeholders})
          ORDER BY h.sort_order ASC, h.id ASC`,
         spaceIds
@@ -225,7 +229,10 @@ class SpacesService {
 
     const enrichment = await loadHotspotProductEnrichment(allHotspots);
     const hotspotsBySpace = {};
+    const seenHotspotIds = new Set();
     for (const h of allHotspots) {
+      if (h.id && seenHotspotIds.has(h.id)) continue;
+      if (h.id) seenHotspotIds.add(h.id);
       if (!hotspotsBySpace[h.space_id]) {
         hotspotsBySpace[h.space_id] = [];
       }
@@ -248,8 +255,9 @@ class SpacesService {
 
     const space = rows[0];
     const [hotspots] = await pool.execute(SPACES_QUERIES.GET_HOTSPOTS_BY_SPACE_ID, [id]);
-    const enrichment = await loadHotspotProductEnrichment(hotspots);
-    space.hotspots = hotspots.map((h) => mapHotspotRecord(h, enrichment));
+    const uniqueHotspots = hotspots.filter((h, idx, arr) => !h.id || arr.findIndex((x) => x.id === h.id) === idx);
+    const enrichment = await loadHotspotProductEnrichment(uniqueHotspots);
+    space.hotspots = uniqueHotspots.map((h) => mapHotspotRecord(h, enrichment));
 
     return space;
   }
@@ -523,8 +531,9 @@ class SpacesService {
 
     for (const space of spaces) {
       const [hotspots] = await pool.execute(SPACES_QUERIES.GET_HOTSPOTS_BY_SPACE_ID, [space.id]);
-      const enrichment = await loadHotspotProductEnrichment(hotspots);
-      space.hotspots = hotspots.map((h) => mapHotspotRecord(h, enrichment));
+      const uniqueHotspots = hotspots.filter((h, idx, arr) => !h.id || arr.findIndex((x) => x.id === h.id) === idx);
+      const enrichment = await loadHotspotProductEnrichment(uniqueHotspots);
+      space.hotspots = uniqueHotspots.map((h) => mapHotspotRecord(h, enrichment));
     }
 
     return spaces;
