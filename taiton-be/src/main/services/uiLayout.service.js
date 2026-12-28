@@ -229,8 +229,8 @@ class UiLayoutService {
     const statusMsg = status === 'pending_approval'
       ? 'submitted for review and approval'
       : (status === 'approved' || status === 'ready_to_live')
-      ? 'saved successfully in database'
-      : 'saved as draft';
+        ? 'saved successfully in database'
+        : 'saved as draft';
 
     return {
       success: true,

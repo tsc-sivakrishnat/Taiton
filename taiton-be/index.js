@@ -4,16 +4,16 @@ const cors = require('cors');
 const dotenv = require('dotenv');
 const path = require('path');
 
-// 1. Base / fallback .env
-dotenv.config();
+// 1. Load primary .env first so explicit .env values take precedence
+dotenv.config({ path: path.join(__dirname, '.env') });
 
-// 2. Load environment variables dynamically based on NODE_ENV (development vs production) with override
+// 2. Load fallback defaults based on NODE_ENV without overriding .env
 const nodeEnv = process.env.NODE_ENV;
 const envFile = nodeEnv === 'production' ? '.env.production' : '.env.development';
 const envFilePath = path.join(__dirname, envFile);
 
 if (fs.existsSync(envFilePath)) {
-  dotenv.config({ path: envFilePath, override: true });
+  dotenv.config({ path: envFilePath, override: false });
 }
 
 // Require DB & routes after env overrides are loaded so pool/prodPool read the active environment
