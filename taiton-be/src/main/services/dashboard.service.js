@@ -2,7 +2,7 @@ const fs = require('fs');
 const os = require('os');
 const { pool } = require('../../resources/connection');
 const DASHBOARD_QUERIES = require('../queries/dashboard.queries');
-const { ensureCpanelSyncTables } = require('./webDataSync.service');
+const { ensureCpanelSyncTables, ensureMissedNightlySyncRan } = require('./webDataSync.service');
 
 let _prevCpuTimes = null;
 let _prevIoSnapshot = null;
@@ -225,6 +225,10 @@ class DashboardService {
 
       try {
         await ensureCpanelSyncTables();
+        await Promise.race([
+          ensureMissedNightlySyncRan({ trigger: 'dashboard-catchup' }),
+          new Promise((resolve) => setTimeout(resolve, 6000)),
+        ]);
       } catch (_) {}
 
       // Web visits, product visits, and registered web users synced into CPanel DB

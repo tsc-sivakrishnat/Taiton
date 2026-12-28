@@ -1,4 +1,5 @@
 const dashboardService = require('../services/dashboard.service');
+const { syncWebDataToCpanel } = require('../services/webDataSync.service');
 const jwt = require('jsonwebtoken');
 
 function extractUserFromReq(req) {
@@ -32,6 +33,22 @@ class DashboardController {
       return res.status(500).json({
         success: false,
         message: 'Failed to fetch dashboard summary',
+        error: error.message,
+      });
+    }
+  }
+
+  // POST /cpanel-api/dashboard/sync-web-data
+  async syncWebData(req, res) {
+    try {
+      const forceFull = Boolean(req.body?.forceFull);
+      const result = await syncWebDataToCpanel({ forceFull, trigger: 'manual-api' });
+      return res.status(200).json(result);
+    } catch (error) {
+      console.error('[DashboardController.syncWebData] Error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to run web data sync',
         error: error.message,
       });
     }

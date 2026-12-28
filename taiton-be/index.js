@@ -3,9 +3,6 @@ const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const path = require('path');
-const { testConnection } = require('./src/resources/connection');
-const { startNightlyWebDataSyncScheduler } = require('./src/main/services/webDataSync.service');
-const cpanelRoutes = require('./src/main/routes/api.routes');
 
 // 1. Base / fallback .env
 dotenv.config();
@@ -18,6 +15,11 @@ const envFilePath = path.join(__dirname, envFile);
 if (fs.existsSync(envFilePath)) {
   dotenv.config({ path: envFilePath, override: true });
 }
+
+// Require DB & routes after env overrides are loaded so pool/prodPool read the active environment
+const { testConnection } = require('./src/resources/connection');
+const { startNightlyWebDataSyncScheduler } = require('./src/main/services/webDataSync.service');
+const cpanelRoutes = require('./src/main/routes/api.routes');
 
 const app = express();
 const PORT = process.env.PORT;

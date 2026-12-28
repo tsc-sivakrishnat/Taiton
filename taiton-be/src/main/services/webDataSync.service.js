@@ -1,12 +1,14 @@
 const { pool, prodPool, prodDbName } = require('../../resources/connection');
 
 const IST_OFFSET_MS = 330 * 60 * 1000;
-const TARGET_IST_HOUR = 0; // 12:35 AM IST (after 12:30 AM India Standard Time)
-const TARGET_IST_MINUTE = 35;
+const TARGET_IST_HOUR = 9; // 9:10 AM IST (testing schedule)
+const TARGET_IST_MINUTE = 10;
 
 let _tablesReady = false;
 let _isSyncRunning = false;
 let _nightlyTimer = null;
+let _lastCatchUpCheckMs = 0;
+let _inFlightCatchUpPromise = null;
 
 function toSqlDateTime(val) {
   if (!val) return null;
@@ -18,6 +20,19 @@ function toSqlDateTime(val) {
   if (Number.isNaN(d.getTime())) return null;
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function getLatestScheduledIstCutoffUtcMs(nowMs = Date.now()) {
+  const istNow = new Date(nowMs + IST_OFFSET_MS);
+  const y = istNow.getUTCFullYear();
+  const m = istNow.getUTCMonth();
+  const d = istNow.getUTCDate();
+
+  let cutoffUtcMs = Date.UTC(y, m, d, TARGET_IST_HOUR, TARGET_IST_MINUTE, 0, 0) - IST_OFFSET_MS;
+  if (cutoffUtcMs > nowMs) {
+    cutoffUtcMs = Date.UTC(y, m, d - 1, TARGET_IST_HOUR, TARGET_IST_MINUTE, 0, 0) - IST_OFFSET_MS;
+  }
+  return cutoffUtcMs;
 }
 
 function getNextIstRunDelayMs(nowMs = Date.now()) {
@@ -136,7 +151,10 @@ async function ensureCpanelSyncTables() {
 
 async function getWatermark(sourceKey) {
   const [rows] = await pool.query(
-    'SELECT last_synced_at, last_synced_id FROM tb_cpanel_sync_watermarks WHERE source_key = ? LIMIT 1',
+    `SELECT DATE_FORMAT(last_synced_at, '%Y-%m-%d %H:%i:%s') AS last_synced_at, last_synced_id
+     FROM tb_cpanel_sync_watermarks
+     WHERE source_key = ?
+     LIMIT 1`,
     [sourceKey]
   );
   return rows[0] || { last_synced_at: null, last_synced_id: 0 };
@@ -177,8 +195,9 @@ async function syncCustomersIncremental(forceFull = false) {
     SELECT id, COALESCE(NULLIF(TRIM(org_code), ''), 'taiton') AS org_code,
            COALESCE(name, '') AS name, COALESCE(email, '') AS email,
            COALESCE(status, 'active') AS status,
-           created_at, updated_at,
-           COALESCE(updated_at, created_at, NOW()) AS watermark_ts
+           DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+           DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at,
+           DATE_FORMAT(COALESCE(updated_at, created_at, NOW()), '%Y-%m-%d %H:%i:%s') AS watermark_ts
     FROM tb_web_customers
   `;
   const params = [];
@@ -263,8 +282,9 @@ async function syncAnalyticsIncremental(forceFull = false) {
            page_route, page_title,
            COALESCE(NULLIF(TRIM(item_type), ''), 'page') AS item_type,
            item_id, COALESCE(views_count, 1) AS views_count,
-           created_at, updated_at,
-           COALESCE(updated_at, created_at, NOW()) AS watermark_ts
+           DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+           DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updated_at,
+           DATE_FORMAT(COALESCE(updated_at, created_at, NOW()), '%Y-%m-%d %H:%i:%s') AS watermark_ts
     FROM tb_web_analytics
   `;
   const params = [];
@@ -365,7 +385,7 @@ async function syncWebDataToCpanel({ forceFull = false, trigger = 'manual' } = {
     try {
       await ensureCpanelSyncTables();
       await saveWatermark('web_customers', { lastSyncedAt: null, lastSyncedId: 0, syncedCount: 0, errorMsg: err.message });
-    } catch (_) {}
+    } catch (_) { }
     return {
       success: false,
       trigger,
@@ -397,8 +417,64 @@ function scheduleNextIstRun() {
   }
 }
 
+/**
+ * Checks whether today's 12:35 AM IST scheduled run (or any prior run) was missed
+ * while the Node process was asleep/stopped (e.g. Hostinger Passenger idle sleep),
+ * and runs an incremental catch-up sync if needed.
+ */
+async function ensureMissedNightlySyncRan({ trigger = 'missed-schedule-catchup' } = {}) {
+  const nowMs = Date.now();
+  if (_inFlightCatchUpPromise) return _inFlightCatchUpPromise;
+  if (_isSyncRunning) return { success: true, skipped: true, reason: 'Sync already in progress' };
+  if (nowMs - _lastCatchUpCheckMs < 2 * 60 * 1000) {
+    return { success: true, skipped: true, reason: 'Checked recently' };
+  }
+
+  _inFlightCatchUpPromise = (async () => {
+    try {
+      _lastCatchUpCheckMs = Date.now();
+      if (!prodDbName || !process.env.PROD_DB_HOST || !process.env.PROD_DB_USER) {
+        return { success: false, skipped: true, reason: 'Web DB (PROD_DB_*) not configured' };
+      }
+
+      await ensureCpanelSyncTables();
+      const [rows] = await pool.query(
+        `SELECT source_key, UNIX_TIMESTAMP(last_run_at) AS last_run_epoch, last_error
+         FROM tb_cpanel_sync_watermarks
+         WHERE source_key IN ('web_customers', 'web_analytics')`
+      );
+
+      const cutoffUtcMs = getLatestScheduledIstCutoffUtcMs(Date.now());
+      const byKey = new Map((rows || []).map((r) => [r.source_key, r]));
+      const needsSync = ['web_customers', 'web_analytics'].some((k) => {
+        const rec = byKey.get(k);
+        if (!rec || !rec.last_run_epoch) return true;
+        if (rec.last_error) return true;
+        const lastRunUtcMs = Number(rec.last_run_epoch) * 1000;
+        return lastRunUtcMs < cutoffUtcMs;
+      });
+
+      if (!needsSync) {
+        return { success: true, skipped: true, reason: `Already synced after latest ${String(TARGET_IST_HOUR).padStart(2, '0')}:${String(TARGET_IST_MINUTE).padStart(2, '0')} IST cutoff` };
+      }
+
+      const res = await syncWebDataToCpanel({ forceFull: false, trigger });
+      console.log(`[WebDataSync] Catch-up sync (${trigger}) result:`, JSON.stringify(res));
+      return res;
+    } catch (err) {
+      console.warn('[WebDataSync] Catch-up check failed:', err.message);
+      return { success: false, error: err.message };
+    } finally {
+      _inFlightCatchUpPromise = null;
+    }
+  })();
+
+  return _inFlightCatchUpPromise;
+}
+
 function startNightlyWebDataSyncScheduler() {
   scheduleNextIstRun();
+  ensureMissedNightlySyncRan({ trigger: 'startup-catchup' }).catch(() => { });
 }
 
 function stopNightlyWebDataSyncScheduler() {
@@ -411,6 +487,7 @@ function stopNightlyWebDataSyncScheduler() {
 module.exports = {
   ensureCpanelSyncTables,
   syncWebDataToCpanel,
+  ensureMissedNightlySyncRan,
   startNightlyWebDataSyncScheduler,
   stopNightlyWebDataSyncScheduler,
   getNextIstRunDelayMs,
