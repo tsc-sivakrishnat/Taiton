@@ -1,8 +1,8 @@
 const { pool, prodPool, prodDbName } = require('../../resources/connection');
 
 const IST_OFFSET_MS = 330 * 60 * 1000;
-const TARGET_IST_HOUR = 9; // 9:10 AM IST (testing schedule)
-const TARGET_IST_MINUTE = 10;
+const TARGET_IST_HOUR = 0; // 9:10 AM IST (testing schedule)
+const TARGET_IST_MINUTE = 35;
 
 let _tablesReady = false;
 let _isSyncRunning = false;
