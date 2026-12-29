@@ -134,7 +134,7 @@ class ProductController {
         });
       }
 
-      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const { evaluateApprovalRuleAndStatus, cascadeDeactivateProductVariants, cleanupDeactivatedReferences } = require('./content.controller');
       const approvalStatus = await evaluateApprovalRuleAndStatus({
         orgCode: pdt.org_code || orgCode || 'taiton',
         type: 'product',
@@ -165,6 +165,8 @@ class ProductController {
           message: `Product with ID ${id} not found`,
         });
       }
+      await cascadeDeactivateProductVariants(pool, { pdtIds: [id], nextStatus: 'deleted' });
+      await cleanupDeactivatedReferences({ type: 'product', recordId: id });
       return res.status(200).json({
         success: true,
         pendingApproval: false,

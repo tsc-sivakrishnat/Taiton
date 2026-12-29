@@ -78,7 +78,8 @@ class WebNotificationsService {
              view, status, sort_order, content_version,
              created_by, created_by_name, created_at, updated_at
       FROM tb_web_notifications
-      WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'deleted'
+      WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+        AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     `;
     const params = [cleanOrg, cleanOrg];
 
@@ -110,7 +111,8 @@ class WebNotificationsService {
               view, status, sort_order, content_version,
               created_by, created_by_name, created_at, updated_at
        FROM tb_web_notifications
-       WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'deleted'
+       WHERE id = ? AND (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+         AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'archived')
        LIMIT 1`,
       [id, cleanOrg, cleanOrg]
     );

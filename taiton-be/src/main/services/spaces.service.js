@@ -173,7 +173,8 @@ class SpacesService {
              s.content_version, s.created_by, s.created_by_name, s.created_at, s.updated_at,
              (SELECT COUNT(*) FROM tb_web_space_hotspots h WHERE h.space_id = s.id) AS hotspot_count
       FROM tb_web_spaces s
-      WHERE (LOWER(s.org_code) = LOWER(?) OR ? IS NULL) AND s.status != 'deleted'
+      WHERE (LOWER(s.org_code) = LOWER(?) OR ? IS NULL)
+        AND LOWER(TRIM(COALESCE(s.status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     `;
     const params = [cleanOrg, cleanOrg];
 
@@ -214,10 +215,9 @@ class SpacesService {
                 info.default_colour AS info_default_colour,
                 info.colours AS info_colours
          FROM tb_web_space_hotspots h
-         LEFT JOIN tb_pdt_products p ON p.id = COALESCE(
-           (SELECT p1.id FROM tb_pdt_products p1 WHERE h.product_id IS NOT NULL AND h.product_id > 0 AND p1.id = h.product_id AND p1.status != 'deleted' LIMIT 1),
-           (SELECT p2.id FROM tb_pdt_products p2 WHERE h.product_code IS NOT NULL AND h.product_code != '' AND p2.pdt_code COLLATE utf8mb4_general_ci = h.product_code COLLATE utf8mb4_general_ci AND p2.status != 'deleted' ORDER BY CASE LOWER(TRIM(p2.status)) WHEN 'live' THEN 1 WHEN 'ready_to_live' THEN 2 WHEN 'approved' THEN 3 WHEN 'draft' THEN 4 WHEN 'inactive' THEN 5 ELSE 99 END ASC, p2.id DESC LIMIT 1),
-           NULLIF(h.product_id, 0)
+         INNER JOIN tb_pdt_products p ON p.id = COALESCE(
+           (SELECT p1.id FROM tb_pdt_products p1 WHERE h.product_id IS NOT NULL AND h.product_id > 0 AND p1.id = h.product_id AND LOWER(TRIM(COALESCE(p1.status, ''))) NOT IN ('deleted', 'inactive', 'archived') LIMIT 1),
+           (SELECT p2.id FROM tb_pdt_products p2 WHERE h.product_code IS NOT NULL AND h.product_code != '' AND p2.pdt_code COLLATE utf8mb4_general_ci = h.product_code COLLATE utf8mb4_general_ci AND LOWER(TRIM(COALESCE(p2.status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY CASE LOWER(TRIM(p2.status)) WHEN 'live' THEN 1 WHEN 'ready_to_live' THEN 2 WHEN 'approved' THEN 3 WHEN 'draft' THEN 4 ELSE 99 END ASC, p2.id DESC LIMIT 1)
          )
          LEFT JOIN tb_pdt_product_info info ON info.id = (SELECT MAX(pi2.id) FROM tb_pdt_product_info pi2 WHERE pi2.pdt_id = p.id)
          WHERE h.space_id IN (${placeholders})

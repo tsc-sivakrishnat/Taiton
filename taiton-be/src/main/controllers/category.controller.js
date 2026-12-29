@@ -120,7 +120,7 @@ class CategoryController {
         });
       }
 
-      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const { evaluateApprovalRuleAndStatus, cascadeDeactivateCategoryTree, cleanupDeactivatedReferences } = require('./content.controller');
       const approvalStatus = await evaluateApprovalRuleAndStatus({
         orgCode: cat.org_code || orgCode,
         type: 'category',
@@ -151,6 +151,13 @@ class CategoryController {
           message: `Category with ID ${id} not found`,
         });
       }
+      const cascaded = await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+      await cleanupDeactivatedReferences({
+        type: 'category',
+        recordId: id,
+        extraCategoryIds: cascaded?.categoryIds || [],
+        extraProductIds: cascaded?.productIds || [],
+      });
       return res.status(200).json({
         success: true,
         pendingApproval: false,

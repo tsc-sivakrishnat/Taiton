@@ -503,7 +503,7 @@ class ReleaseSyncService {
             );
             if (existRows.length > 0) {
               if (isDeactivating) {
-                if (String(existRows[0].status || '').toLowerCase() !== 'live') {
+                if (!['live', 'active'].includes(String(existRows[0].status || '').toLowerCase())) {
                   return null;
                 }
                 opType = 'DELETE';
@@ -1272,6 +1272,12 @@ class ReleaseSyncService {
                ON DUPLICATE KEY UPDATE org_code = VALUES(org_code), name = VALUES(name), image_url = VALUES(image_url), hex_code = VALUES(hex_code)`,
               [cc.id, cc.org_code || 'taiton', cc.name, cc.image_url || null, cc.hex_code || null]
             );
+          }
+          const activeColorIds = cRows.map((c) => Number(c.id)).filter((n) => !isNaN(n) && n > 0);
+          if (activeColorIds.length > 0) {
+            await prodPool.query(`DELETE FROM tb_pdt_commons_colors WHERE id NOT IN (${activeColorIds.map(() => '?').join(',')})`, activeColorIds);
+          } else {
+            await prodPool.query(`DELETE FROM tb_pdt_commons_colors`);
           }
         } catch (ccErr) {
           console.warn('[ReleaseSyncService] Commons colors sync warning:', ccErr.message);
@@ -2057,8 +2063,8 @@ class ReleaseSyncService {
         );
       } else if (tableName === 'tb_pdt_products') {
         await prodPool.query(
-          `UPDATE tb_pdt_products SET org_code = ?, parent_id = ?, sub_id = ?, pdt_code = ?, product = ?, primary_img = ?, status = ?, content_version = ? WHERE id = ?`,
-          [prev.org_code, prev.parent_id || 0, prev.sub_id || null, prev.pdt_code, prev.product, prev.primary_img || null, prev.status || 'live', prev.content_version || 1, recordId]
+          `UPDATE tb_pdt_products SET org_code = ?, parent_id = ?, sub_id = ?, pdt_code = ?, product = ?, primary_img = ?, brand = ?, default_colour = ?, default_colour_id = ?, colours = ?, colour_ids = ?, status = ?, content_version = ? WHERE id = ?`,
+          [prev.org_code, prev.parent_id || 0, prev.sub_id || null, prev.pdt_code, prev.product, prev.primary_img || null, prev.brand || null, prev.default_colour || null, prev.default_colour_id || null, prev.colours || null, prev.colour_ids || null, prev.status || 'live', prev.content_version || 1, recordId]
         );
 
         if (prev._product_info) {

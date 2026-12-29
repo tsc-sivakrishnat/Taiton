@@ -9,7 +9,8 @@ const CONTENT_QUERIES = {
            c.primary_image, c.post_content
     FROM tb_web_blogs b
     LEFT JOIN tb_web_blog_content c ON b.id = c.blog_id
-    WHERE (LOWER(b.org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(b.org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) AND b.status != 'archived'
+    WHERE (LOWER(b.org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(b.org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL)
+      AND LOWER(TRIM(COALESCE(b.status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     ORDER BY b.id DESC
   `,
 
@@ -40,7 +41,8 @@ const CONTENT_QUERIES = {
   GET_ALL_CAREERS: `
     SELECT id, org_code, title, department, location, employment_type, experience, qualification, salary_range, description, requirements, apply_link, status, view, created_at, updated_at
     FROM tb_web_careers
-    WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'archived'
+    WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+      AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     ORDER BY id DESC
   `,
 
@@ -59,7 +61,8 @@ const CONTENT_QUERIES = {
   GET_ALL_CATALOGS: `
     SELECT id, org_code, name, category, orientation, edition, page_count, updated_badge, summary, file_url, file_url_priced, thumbnail_img, publish_year, product_page_thumbnail, page_name, image_1, image_2, page_groups, status, created_at, updated_at
     FROM tb_web_catalogs
-    WHERE (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL) AND status != 'archived'
+    WHERE (LOWER(org_code) = LOWER(?) OR (LOWER(?) IN ('tait', 'taiton', 'org_taiton') AND LOWER(org_code) IN ('tait', 'taiton', 'org_taiton')) OR ? IS NULL)
+      AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     ORDER BY id DESC
   `,
 

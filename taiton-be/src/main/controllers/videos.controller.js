@@ -362,6 +362,10 @@ class VideosController {
       };
 
       const updated = await videosService.updateVideo(id, orgCode, { ...payloadData, status: finalStatus }, userInfo);
+      if (isDeactivating) {
+        const { cleanupDeactivatedReferences } = require('./content.controller');
+        await cleanupDeactivatedReferences({ type: 'video', recordId: id });
+      }
       const mapped = mapVideoItem(updated);
 
       return res.status(200).json({
@@ -428,6 +432,9 @@ class VideosController {
         id: user?.id || 0,
         fullName: userName,
       });
+
+      const { cleanupDeactivatedReferences } = require('./content.controller');
+      await cleanupDeactivatedReferences({ type: 'video', recordId: id });
 
       return res.status(200).json({
         success: true,

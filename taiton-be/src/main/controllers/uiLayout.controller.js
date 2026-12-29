@@ -328,7 +328,7 @@ class UiLayoutController {
       );
       const row = rows[0];
       const orgCode = row?.org_code || getOrgCode(req) || 'taiton';
-      const { evaluateApprovalRuleAndStatus } = require('./content.controller');
+      const { evaluateApprovalRuleAndStatus, cleanupDeactivatedReferences } = require('./content.controller');
       const approvalStatus = await evaluateApprovalRuleAndStatus({
         orgCode,
         type: 'testimonial',
@@ -347,6 +347,7 @@ class UiLayoutController {
         });
       }
       await pool.execute(`UPDATE tb_web_testimonials SET status = 'deleted' WHERE id = ?`, [id]);
+      await cleanupDeactivatedReferences({ type: 'testimonial', recordId: id });
       return res.status(200).json({ success: true, pendingApproval: false, message: 'Testimonial deleted' });
     } catch (error) {
       console.error('[UiLayoutController.deleteTestimonial] Error:', error);

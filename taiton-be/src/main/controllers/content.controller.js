@@ -1,6 +1,6 @@
 const path = require('path');
 const fs = require('fs');
-const { pool } = require('../../resources/connection');
+const { pool, prodPool } = require('../../resources/connection');
 const contentService = require('../services/content.service');
 const spacesController = require('./spaces.controller');
 const videosController = require('./videos.controller');
@@ -226,7 +226,190 @@ async function cascadeDeactivateCategoryTree(pool, { rootCategoryId, nextStatus 
     categories: deactivatedCategories,
     products: deactivatedProducts,
     variants: deactivatedVariants,
+    categoryIds: descendantCatIds,
+    productIds: pdtIds,
   };
+}
+
+async function pruneUiLayoutContentReferences(targetPool, { productIds = [], blogIds = [], videoIds = [], testimonialIds = [] } = {}) {
+  if (!targetPool) return;
+  const prodSet = new Set(productIds.map(Number).filter((n) => n > 0));
+  const blogSet = new Set(blogIds.map(Number).filter((n) => n > 0));
+  const videoSet = new Set(videoIds.map(Number).filter((n) => n > 0));
+  const testSet = new Set(testimonialIds.map(Number).filter((n) => n > 0));
+  if (prodSet.size === 0 && blogSet.size === 0 && videoSet.size === 0 && testSet.size === 0) return;
+
+  try {
+    const [rows] = await targetPool.query(
+      `SELECT cnt.id, cnt.content_json, c.component_key
+       FROM tb_ui_component_content cnt
+       JOIN tb_ui_page_components pc ON cnt.page_component_id = pc.id
+       JOIN tb_ui_components c ON pc.component_id = c.id
+       WHERE LOWER(TRIM(COALESCE(cnt.status, ''))) != 'archived'`
+    );
+    for (const row of rows || []) {
+      const compKey = String(row.component_key || '').toLowerCase().trim();
+      let json = safeJsonParse(row.content_json, null);
+      if (!json || typeof json !== 'object') continue;
+      let changed = false;
+
+      if (prodSet.size > 0 && ['featured-products', 'featured_products', 'new-arrivals', 'new_arrivals'].includes(compKey)) {
+        for (const field of ['selectedProductIds', 'productIds']) {
+          if (Array.isArray(json[field])) {
+            const next = json[field].filter((id) => !prodSet.has(Number(id)));
+            if (next.length !== json[field].length) {
+              json[field] = next;
+              changed = true;
+            }
+          }
+        }
+        if (Array.isArray(json.items)) {
+          const next = json.items.filter((it) => !it || !prodSet.has(Number(it.id)));
+          if (next.length !== json.items.length) {
+            json.items = next;
+            changed = true;
+          }
+        }
+      }
+
+      if (blogSet.size > 0 && ['blogs-page-hero', 'awards-and-achievements', 'exhibitions-and-events', 'landmark-projects', 'landmark_projects'].includes(compKey)) {
+        if (json.featuredBlogId && blogSet.has(Number(json.featuredBlogId))) {
+          json.featuredBlogId = null;
+          json.featuredBlog = null;
+          changed = true;
+        }
+        if (json.featuredBlog && blogSet.has(Number(json.featuredBlog.id))) {
+          json.featuredBlog = null;
+          json.featuredBlogId = null;
+          changed = true;
+        }
+        for (const field of ['selectedBlogIds', 'blogIds', 'trendingBlogIds']) {
+          if (Array.isArray(json[field])) {
+            const next = json[field].filter((id) => !blogSet.has(Number(id)));
+            if (next.length !== json[field].length) {
+              json[field] = next;
+              changed = true;
+            }
+          }
+        }
+        for (const field of ['items', 'trendingItems']) {
+          if (Array.isArray(json[field])) {
+            const next = json[field].filter((it) => !it || !blogSet.has(Number(it.id)));
+            if (next.length !== json[field].length) {
+              json[field] = next;
+              changed = true;
+            }
+          }
+        }
+      }
+
+      if (videoSet.size > 0 && compKey === 'featured-videos') {
+        if ((json.mainVideoId && videoSet.has(Number(json.mainVideoId))) || (json.mainVideo && videoSet.has(Number(json.mainVideo.id)))) {
+          json.mainVideoId = null;
+          json.mainVideo = null;
+          changed = true;
+        }
+        if (Array.isArray(json.subVideoIds)) {
+          const next = json.subVideoIds.filter((id) => !videoSet.has(Number(id)));
+          if (next.length !== json.subVideoIds.length) {
+            json.subVideoIds = next;
+            changed = true;
+          }
+        }
+        if (Array.isArray(json.subVideos)) {
+          const next = json.subVideos.filter((v) => !v || !videoSet.has(Number(v.id)));
+          if (next.length !== json.subVideos.length) {
+            json.subVideos = next;
+            changed = true;
+          }
+        }
+      }
+
+      if (testSet.size > 0 && compKey === 'client-testimonials') {
+        if (Array.isArray(json.selectedTestimonialIds)) {
+          const next = json.selectedTestimonialIds.filter((id) => !testSet.has(Number(id)));
+          if (next.length !== json.selectedTestimonialIds.length) {
+            json.selectedTestimonialIds = next;
+            changed = true;
+          }
+        }
+        if (Array.isArray(json.items)) {
+          const next = json.items.filter((it) => !it || !testSet.has(Number(it.id)));
+          if (next.length !== json.items.length) {
+            json.items = next;
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        await targetPool.query(
+          `UPDATE tb_ui_component_content SET content_json = ? WHERE id = ?`,
+          [JSON.stringify(json), row.id]
+        );
+      }
+    }
+  } catch (pruneErr) {
+    console.warn('[pruneUiLayoutContentReferences] warning:', pruneErr.message);
+  }
+}
+
+async function cleanupDeactivatedReferences({ type, recordId, extraCategoryIds = [], extraProductIds = [] } = {}) {
+  const cleanType = String(type || '').toLowerCase().trim();
+  const idNum = Number(recordId);
+  const allCatIds = Array.from(new Set([
+    ...(['category', 'subcategory'].includes(cleanType) && idNum > 0 ? [idNum] : []),
+    ...extraCategoryIds.map(Number).filter((n) => n > 0),
+  ]));
+  const allProdIds = Array.from(new Set([
+    ...(cleanType === 'product' && idNum > 0 ? [idNum] : []),
+    ...extraProductIds.map(Number).filter((n) => n > 0),
+  ]));
+  const blogIds = ['blog', 'blogs'].includes(cleanType) && idNum > 0 ? [idNum] : [];
+  const careerIds = ['career', 'careers'].includes(cleanType) && idNum > 0 ? [idNum] : [];
+  const catalogIds = ['catalog', 'catalogs'].includes(cleanType) && idNum > 0 ? [idNum] : [];
+  const videoIds = ['video', 'videos'].includes(cleanType) && idNum > 0 ? [idNum] : [];
+  const testimonialIds = ['testimonial', 'testimonials'].includes(cleanType) && idNum > 0 ? [idNum] : [];
+
+  const seoRouteExts = [];
+  for (const cid of allCatIds) {
+    seoRouteExts.push(`cat-${cid}`, `subcat-${cid}`, `s2c-${cid}`);
+  }
+  for (const pid of allProdIds) {
+    seoRouteExts.push(`prd-${pid}`, String(pid));
+  }
+  for (const bid of blogIds) {
+    seoRouteExts.push(`blog-${bid}`, `post-${bid}`);
+  }
+  for (const jid of careerIds) {
+    seoRouteExts.push(`career-${jid}`, `job-${jid}`);
+  }
+  for (const ctid of catalogIds) {
+    seoRouteExts.push(`catalog-${ctid}`);
+  }
+
+  if (seoRouteExts.length > 0) {
+    try {
+      const placeholders = seoRouteExts.map(() => '?').join(',');
+      await pool.query(
+        `UPDATE tb_web_seo SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE route_ext IN (${placeholders}) AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')`,
+        seoRouteExts
+      );
+    } catch (seoErr) {
+      console.warn('[cleanupDeactivatedReferences] seo archive warning:', seoErr.message);
+    }
+  }
+
+  await pruneUiLayoutContentReferences(pool, {
+    productIds: allProdIds,
+    blogIds,
+    videoIds,
+    testimonialIds,
+  });
+
+  if (testimonialIds.length > 0 && prodPool) {
+    await pruneUiLayoutContentReferences(prodPool, { testimonialIds });
+  }
 }
 
 function resolveAlignedProductThumbnail({ variantImg, productImg, commonImgs, variantExtraImgs } = {}) {
@@ -1092,7 +1275,7 @@ class ContentController {
       }
 
       if (cleanType === 'seo' || cleanType === 'seo_page' || cleanType === 'seo_pages' || cleanType === 'seopage') {
-        let queryStr = `SELECT id, org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, schema_type, status, view, is_page_seo, created_at, updated_at FROM tb_web_seo WHERE (LOWER(org_code) = LOWER(?) OR ? = '') AND status != 'archived' AND status != 'deleted' AND (is_page_seo = 1 OR (route_ext NOT LIKE 'blog-%' AND route_ext NOT LIKE 'post-%' AND route_ext NOT LIKE 'career-%' AND route_ext NOT LIKE 'job-%' AND route_ext NOT LIKE 'catalog-%' AND route_ext NOT LIKE 'cat-%' AND route_ext NOT LIKE 'subcat-%' AND route_ext NOT LIKE 'prd-%' AND route_ext NOT REGEXP '^[0-9]+$'))`;
+        let queryStr = `SELECT id, org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, schema_type, status, view, is_page_seo, created_at, updated_at FROM tb_web_seo WHERE (LOWER(org_code) = LOWER(?) OR ? = '') AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (is_page_seo = 1 OR (route_ext NOT LIKE 'blog-%' AND route_ext NOT LIKE 'post-%' AND route_ext NOT LIKE 'career-%' AND route_ext NOT LIKE 'job-%' AND route_ext NOT LIKE 'catalog-%' AND route_ext NOT LIKE 'cat-%' AND route_ext NOT LIKE 'subcat-%' AND route_ext NOT LIKE 'prd-%' AND route_ext NOT REGEXP '^[0-9]+$'))`;
         const params = [orgCode, orgCode];
 
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
@@ -1114,7 +1297,7 @@ class ContentController {
 
         const [rows] = await pool.execute(queryStr, params);
 
-        let countQuery = `SELECT COUNT(*) as total FROM tb_web_seo WHERE (LOWER(org_code) = LOWER(?) OR ? = '') AND status != 'archived' AND status != 'deleted' AND (is_page_seo = 1 OR (route_ext NOT LIKE 'blog-%' AND route_ext NOT LIKE 'post-%' AND route_ext NOT LIKE 'career-%' AND route_ext NOT LIKE 'job-%' AND route_ext NOT LIKE 'catalog-%' AND route_ext NOT LIKE 'cat-%' AND route_ext NOT LIKE 'subcat-%' AND route_ext NOT LIKE 'prd-%' AND route_ext NOT REGEXP '^[0-9]+$'))`;
+        let countQuery = `SELECT COUNT(*) as total FROM tb_web_seo WHERE (LOWER(org_code) = LOWER(?) OR ? = '') AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') AND (is_page_seo = 1 OR (route_ext NOT LIKE 'blog-%' AND route_ext NOT LIKE 'post-%' AND route_ext NOT LIKE 'career-%' AND route_ext NOT LIKE 'job-%' AND route_ext NOT LIKE 'catalog-%' AND route_ext NOT LIKE 'cat-%' AND route_ext NOT LIKE 'subcat-%' AND route_ext NOT LIKE 'prd-%' AND route_ext NOT REGEXP '^[0-9]+$'))`;
         const countParams = [orgCode, orgCode];
         if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
           if (statusParam === 'active' || statusParam === 'live') {
@@ -1182,7 +1365,7 @@ class ContentController {
       }
 
       // Web Feed (Fallback for ui_element, feed, announcement, etc.)
-      let queryStr = `SELECT id, org_code, feed_type, ref_table, ref_id, title, summary, img, published_at, status, created_at FROM tb_web_feed WHERE LOWER(org_code) = LOWER(?) AND status != 'archived' AND status != 'deleted'`;
+      let queryStr = `SELECT id, org_code, feed_type, ref_table, ref_id, title, summary, img, published_at, status, created_at FROM tb_web_feed WHERE LOWER(org_code) = LOWER(?) AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')`;
       const params = [orgCode];
 
       if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
@@ -1200,7 +1383,7 @@ class ContentController {
 
       const [rows] = await pool.execute(queryStr, params);
 
-      let countQuery = `SELECT COUNT(*) as total FROM tb_web_feed WHERE LOWER(org_code) = LOWER(?) AND status != 'archived' AND status != 'deleted'`;
+      let countQuery = `SELECT COUNT(*) as total FROM tb_web_feed WHERE LOWER(org_code) = LOWER(?) AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')`;
       const countParams = [orgCode];
       if (statusParam && statusParam !== 'all' && statusParam !== 'any') {
         countQuery += ` AND LOWER(status) = ?`;
@@ -2556,26 +2739,30 @@ class ContentController {
             [id, payload?.featured_image || payload?.main_image || payload?.primary_image || null, fullPayloadJson]
           );
 
-          try {
-            const seoTitle = payload?.seo_meta_title || title;
-            const seoDesc = payload?.seo_meta_description || summary || title;
-            const focusKw = payload?.focus_keyword || null;
-            const secKw = payload?.secondary_keywords || null;
-            const imgUrl = payload?.featured_image || payload?.primary_image || null;
-            const imgAlt = payload?.image_alt_text || null;
-            const relPdts = payload?.related_products || null;
-            const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
+          if (!isDeactivating) {
+            try {
+              const seoTitle = payload?.seo_meta_title || title;
+              const seoDesc = payload?.seo_meta_description || summary || title;
+              const focusKw = payload?.focus_keyword || null;
+              const secKw = payload?.secondary_keywords || null;
+              const imgUrl = payload?.featured_image || payload?.primary_image || null;
+              const imgAlt = payload?.image_alt_text || null;
+              const relPdts = payload?.related_products || null;
+              const robotTag = payload?.robots_tag || payload?.robot || 'index, follow';
 
-            const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
-            const routeId = rRows[0]?.id || 1;
+              const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+              const routeId = rRows[0]?.id || 1;
 
-            await pool.execute(
-              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
-              [orgCode, routeId, `blog-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag]
-            );
-          } catch (seoErr) { }
+              await pool.execute(
+                `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, status, content_version)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+                 ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot)`,
+                [orgCode, routeId, `blog-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag]
+              );
+            } catch (seoErr) { }
+          } else {
+            await cleanupDeactivatedReferences({ type: 'blog', recordId: id });
+          }
         }
 
         await logAudit({
@@ -2638,7 +2825,7 @@ class ContentController {
             ]
           );
 
-          if (payload?.seo_meta_title !== undefined || payload?.seo_meta_description !== undefined) {
+          if (!isDeactivating && (payload?.seo_meta_title !== undefined || payload?.seo_meta_description !== undefined)) {
             try {
               const seoTitle = payload?.seo_meta_title || title;
               const seoDesc = payload?.seo_meta_description || '';
@@ -2673,6 +2860,8 @@ class ContentController {
             } catch (seoErr) {
               console.error('[ContentController.updateContent] Warning - tb_web_seo update failed for career:', seoErr.message);
             }
+          } else if (isDeactivating) {
+            await cleanupDeactivatedReferences({ type: 'career', recordId: id });
           }
         }
 
@@ -2725,6 +2914,9 @@ class ContentController {
             id
           ]
         );
+        if (isDeactivating) {
+          await cleanupDeactivatedReferences({ type: 'catalog', recordId: id });
+        }
         await logAudit({
           orgCode,
           tableName: 'tb_web_catalogs',
@@ -2778,46 +2970,58 @@ class ContentController {
           [title, itemType, parentId, descText, imgUrl, bannerImg, catalogId, urlSlug, status, nextView, id]
         );
 
+        let cascadedCatIds = [];
+        let cascadedProdIds = [];
         if (['inactive', 'deleted', 'archived'].includes(String(status || '').toLowerCase())) {
-          await cascadeDeactivateCategoryTree(pool, {
+          const cascaded = await cascadeDeactivateCategoryTree(pool, {
             rootCategoryId: id,
             nextStatus: status,
           });
+          cascadedCatIds = cascaded?.categoryIds || [];
+          cascadedProdIds = cascaded?.productIds || [];
+          await cleanupDeactivatedReferences({
+            type: 'category',
+            recordId: id,
+            extraCategoryIds: cascadedCatIds,
+            extraProductIds: cascadedProdIds,
+          });
         }
 
-        try {
-          const seoTitle = payload?.seo_meta_title || title;
-          const seoDesc = payload?.seo_meta_description || descText || summary || title;
-          const focusKw = payload?.focus_keyword || null;
-          const secKw = payload?.secondary_keywords || null;
-          const imgAlt = payload?.image_alt_text || null;
-          const rawRelCat = payload?.related_products || payload?.related_pdts || null;
-          const relPdts = rawRelCat ? (typeof rawRelCat === 'object' ? JSON.stringify(rawRelCat) : String(rawRelCat)) : null;
-          const robotTag = payload?.robot || 'index, follow';
-          const canonicalUrl = payload?.canonical_url || null;
-          const ogTitle = payload?.og_title || seoTitle;
-          const ogDesc = payload?.og_description || seoDesc;
+        if (!isDeactivating) {
+          try {
+            const seoTitle = payload?.seo_meta_title || title;
+            const seoDesc = payload?.seo_meta_description || descText || summary || title;
+            const focusKw = payload?.focus_keyword || null;
+            const secKw = payload?.secondary_keywords || null;
+            const imgAlt = payload?.image_alt_text || null;
+            const rawRelCat = payload?.related_products || payload?.related_pdts || null;
+            const relPdts = rawRelCat ? (typeof rawRelCat === 'object' ? JSON.stringify(rawRelCat) : String(rawRelCat)) : null;
+            const robotTag = payload?.robot || 'index, follow';
+            const canonicalUrl = payload?.canonical_url || null;
+            const ogTitle = payload?.og_title || seoTitle;
+            const ogDesc = payload?.og_description || seoDesc;
 
-          const [uRes] = await pool.execute(
-            `UPDATE tb_web_seo
-             SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = COALESCE(?, canonical_url), og_title = COALESCE(?, og_title), og_description = COALESCE(?, og_description), updated_at = CURRENT_TIMESTAMP
-             WHERE route_ext IN (?, ?, ?)
-               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))`,
-            [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `cat-${id}`, `subcat-${id}`, `s2c-${id}`, orgCode]
-          );
-
-          if (uRes.affectedRows === 0) {
-            const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
-            const routeId = rRows[0]?.id || 1;
-            await pool.execute(
-              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
-              [oldVal?.org_code || orgCode, routeId, `cat-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc]
+            const [uRes] = await pool.execute(
+              `UPDATE tb_web_seo
+               SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = COALESCE(?, canonical_url), og_title = COALESCE(?, og_title), og_description = COALESCE(?, og_description), updated_at = CURRENT_TIMESTAMP
+               WHERE route_ext IN (?, ?, ?)
+                 AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))`,
+              [seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `cat-${id}`, `subcat-${id}`, `s2c-${id}`, orgCode]
             );
+
+            if (uRes.affectedRows === 0) {
+              const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+              const routeId = rRows[0]?.id || 1;
+              await pool.execute(
+                `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+                 ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
+                [oldVal?.org_code || orgCode, routeId, `cat-${id}`, seoTitle, seoDesc, focusKw, secKw, imgUrl, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc]
+              );
+            }
+          } catch (seoErr) {
+            console.error('[ContentController.updateContent] Warning - tb_web_seo update failed:', seoErr.message);
           }
-        } catch (seoErr) {
-          console.error('[ContentController.updateContent] Warning - tb_web_seo update failed:', seoErr.message);
         }
 
         await logAudit({
@@ -2907,40 +3111,43 @@ class ContentController {
             pdtIds: [id],
             nextStatus: status,
           });
+          await cleanupDeactivatedReferences({ type: 'product', recordId: id });
         }
 
-        try {
-          const seoTitle = String(payload?.seo_meta_title || '').trim();
-          const seoDesc = String(payload?.seo_meta_description || '').trim();
-          const focusKw = payload?.focus_keyword ? String(payload.focus_keyword).trim() : null;
-          const secKw = payload?.secondary_keywords ? String(payload.secondary_keywords).trim() : null;
-          const imgAlt = payload?.image_alt_text || null;
-          const relPdts = relatedPdtsStr || null;
-          const robotTag = payload?.robot || 'index, follow';
-          const canonicalUrl = payload?.canonical_url || null;
-          const ogTitle = payload?.og_title || seoTitle || null;
-          const ogDesc = payload?.og_description || seoDesc || null;
+        if (!isDeactivating) {
+          try {
+            const seoTitle = String(payload?.seo_meta_title || '').trim();
+            const seoDesc = String(payload?.seo_meta_description || '').trim();
+            const focusKw = payload?.focus_keyword ? String(payload.focus_keyword).trim() : null;
+            const secKw = payload?.secondary_keywords ? String(payload.secondary_keywords).trim() : null;
+            const imgAlt = payload?.image_alt_text || null;
+            const relPdts = relatedPdtsStr || null;
+            const robotTag = payload?.robot || 'index, follow';
+            const canonicalUrl = payload?.canonical_url || null;
+            const ogTitle = payload?.og_title || seoTitle || null;
+            const ogDesc = payload?.og_description || seoDesc || null;
 
-          const [uRes] = await pool.execute(
-            `UPDATE tb_web_seo
-             SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = COALESCE(?, canonical_url), og_title = COALESCE(?, og_title), og_description = COALESCE(?, og_description), updated_at = CURRENT_TIMESTAMP
-             WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'product%' OR route_ext LIKE 'prd%')))
-               AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))`,
-            [seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `prd-${id}`, String(id), title, orgCode]
-          );
-
-          if (uRes.affectedRows === 0 && (seoTitle || seoDesc || focusKw || secKw || canonicalUrl)) {
-            const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
-            const routeId = rRows[0]?.id || 1;
-            await pool.execute(
-              `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
-               ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
-              [oldVal?.org_code || orgCode, routeId, `prd-${id}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc]
+            const [uRes] = await pool.execute(
+              `UPDATE tb_web_seo
+               SET title = ?, description = ?, focus_keywords = ?, keywords = ?, img = ?, img_alt = ?, related_products = ?, robot = ?, canonical_url = COALESCE(?, canonical_url), og_title = COALESCE(?, og_title), og_description = COALESCE(?, og_description), updated_at = CURRENT_TIMESTAMP
+               WHERE (route_ext = ? OR route_ext = ? OR (LOWER(title) = LOWER(?) AND (route_ext LIKE 'product%' OR route_ext LIKE 'prd%')))
+                 AND (LOWER(org_code) = LOWER(?) OR LOWER(org_code) IN ('tait', 'taiton', 'org_taiton', 'techtrole'))`,
+              [seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc, `prd-${id}`, String(id), title, orgCode]
             );
+
+            if (uRes.affectedRows === 0 && (seoTitle || seoDesc || focusKw || secKw || canonicalUrl)) {
+              const [rRows] = await pool.execute('SELECT id FROM tb_config_routes ORDER BY id ASC LIMIT 1');
+              const routeId = rRows[0]?.id || 1;
+              await pool.execute(
+                `INSERT INTO tb_web_seo (org_code, route_id, route_ext, title, description, focus_keywords, keywords, img, img_alt, related_products, robot, canonical_url, og_title, og_description, status, content_version)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', 1)
+                 ON DUPLICATE KEY UPDATE title=VALUES(title), description=VALUES(description), focus_keywords=VALUES(focus_keywords), keywords=VALUES(keywords), img=VALUES(img), img_alt=VALUES(img_alt), related_products=VALUES(related_products), robot=VALUES(robot), canonical_url=VALUES(canonical_url), og_title=VALUES(og_title), og_description=VALUES(og_description)`,
+                [oldVal?.org_code || orgCode, routeId, `prd-${id}`, seoTitle, seoDesc, focusKw, secKw, primaryImg, imgAlt, relPdts, robotTag, canonicalUrl, ogTitle, ogDesc]
+              );
+            }
+          } catch (seoErr) {
+            console.error('[ContentController.updateContent] Warning - tb_web_seo update failed for product:', seoErr.message);
           }
-        } catch (seoErr) {
-          console.error('[ContentController.updateContent] Warning - tb_web_seo update failed for product:', seoErr.message);
         }
 
         await logAudit({
@@ -3252,25 +3459,41 @@ class ContentController {
 
       if (cleanType === 'category') {
         await pool.execute(`UPDATE tb_pdt_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
-        await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+        const cascaded = await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+        await cleanupDeactivatedReferences({
+          type: 'category',
+          recordId: id,
+          extraCategoryIds: cascaded?.categoryIds || [],
+          extraProductIds: cascaded?.productIds || [],
+        });
       } else if (cleanType === 'subcategory') {
         if (resolvedTable === 'tb_pdt_categories') {
           await pool.execute(`UPDATE tb_pdt_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
         } else {
           await pool.execute(`UPDATE tb_pdt_sub_categories SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
         }
-        await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+        const cascaded = await cascadeDeactivateCategoryTree(pool, { rootCategoryId: id, nextStatus: 'deleted' });
+        await cleanupDeactivatedReferences({
+          type: 'category',
+          recordId: id,
+          extraCategoryIds: cascaded?.categoryIds || [],
+          extraProductIds: cascaded?.productIds || [],
+        });
       } else if (cleanType === 'product') {
         await pool.execute(`UPDATE tb_pdt_products SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
         await cascadeDeactivateProductVariants(pool, { pdtIds: [id], nextStatus: 'deleted' });
+        await cleanupDeactivatedReferences({ type: 'product', recordId: id });
       } else if (cleanType === 'variant') {
         await pool.execute(`UPDATE tb_pdt_variants SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else if (cleanType === 'blogs' || cleanType === 'blog') {
         await pool.execute(`UPDATE tb_web_blogs SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        await cleanupDeactivatedReferences({ type: 'blog', recordId: id });
       } else if (cleanType === 'careers' || cleanType === 'career') {
         await pool.execute(`UPDATE tb_web_careers SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        await cleanupDeactivatedReferences({ type: 'career', recordId: id });
       } else if (cleanType === 'catalogs' || cleanType === 'catalog') {
         await pool.execute(`UPDATE tb_web_catalogs SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+        await cleanupDeactivatedReferences({ type: 'catalog', recordId: id });
       } else if (cleanType === 'seo' || cleanType === 'seo_page' || cleanType === 'seo_pages' || cleanType === 'seopage') {
         await pool.execute(`UPDATE tb_web_seo SET status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
       } else {
@@ -3353,7 +3576,7 @@ class ContentController {
 
       try {
         const [cRows] = await pool.execute(
-          `SELECT id, type, parent_id, category FROM tb_pdt_categories WHERE LOWER(org_code) = LOWER(?) AND LOWER(status) != 'deleted' ORDER BY id ASC`,
+          `SELECT id, type, parent_id, category FROM tb_pdt_categories WHERE LOWER(org_code) = LOWER(?) AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY id ASC`,
           [orgCode]
         );
         cats = cRows || [];
@@ -3363,7 +3586,7 @@ class ContentController {
 
       try {
         const [pRows] = await pool.execute(
-          `SELECT id, pdt_code, product FROM tb_pdt_products WHERE LOWER(org_code) = LOWER(?) AND LOWER(status) != 'deleted' ORDER BY id ASC`,
+          `SELECT id, pdt_code, product FROM tb_pdt_products WHERE LOWER(org_code) = LOWER(?) AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY id ASC`,
           [orgCode]
         );
         pdts = pRows || [];
@@ -3373,7 +3596,7 @@ class ContentController {
 
       try {
         const [catlRows] = await pool.execute(
-          `SELECT id, catalog_id, name FROM tb_web_catalogs WHERE LOWER(status) != 'deleted' ORDER BY id ASC`
+          `SELECT id, catalog_id, name FROM tb_web_catalogs WHERE LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY id ASC`
         );
         catls = catlRows || [];
       } catch (catlErr) {
@@ -4562,33 +4785,50 @@ class ContentController {
           } else if (targetTable === 'tb_pdt_categories' || type === 'category') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_pdt_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
-            await cascadeDeactivateCategoryTree(pool, { rootCategoryId: targetRecordId, nextStatus: finalStatus });
+            const cascaded = await cascadeDeactivateCategoryTree(pool, { rootCategoryId: targetRecordId, nextStatus: finalStatus });
+            await cleanupDeactivatedReferences({
+              type: 'category',
+              recordId: targetRecordId,
+              extraCategoryIds: cascaded?.categoryIds || [],
+              extraProductIds: cascaded?.productIds || [],
+            });
           } else if (targetTable === 'tb_pdt_sub_categories' || type === 'subcategory') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_pdt_sub_categories SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
-            await cascadeDeactivateCategoryTree(pool, { rootCategoryId: targetRecordId, nextStatus: finalStatus });
+            const cascaded = await cascadeDeactivateCategoryTree(pool, { rootCategoryId: targetRecordId, nextStatus: finalStatus });
+            await cleanupDeactivatedReferences({
+              type: 'category',
+              recordId: targetRecordId,
+              extraCategoryIds: cascaded?.categoryIds || [],
+              extraProductIds: cascaded?.productIds || [],
+            });
           } else if (targetTable === 'tb_pdt_products' || type === 'product') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_pdt_products SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
             await cascadeDeactivateProductVariants(pool, { pdtIds: [targetRecordId], nextStatus: finalStatus });
+            await cleanupDeactivatedReferences({ type: 'product', recordId: targetRecordId });
           } else if (targetTable === 'tb_pdt_variants' || type === 'variant') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_pdt_variants SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
           } else if (targetTable === 'tb_web_blogs' || type === 'blog' || type === 'blogs') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
             await pool.execute(`UPDATE tb_web_blogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cleanupDeactivatedReferences({ type: 'blog', recordId: targetRecordId });
           } else if (targetTable === 'tb_web_careers' || type === 'career' || type === 'careers') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
             await pool.execute(`UPDATE tb_web_careers SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cleanupDeactivatedReferences({ type: 'career', recordId: targetRecordId });
           } else if (targetTable === 'tb_web_catalogs' || type === 'catalog' || type === 'catalogs') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'archived';
             await pool.execute(`UPDATE tb_web_catalogs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cleanupDeactivatedReferences({ type: 'catalog', recordId: targetRecordId });
           } else if (targetTable === 'tb_web_spaces' || type === 'space' || type === 'spaces' || type === 'explore_space') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_web_spaces SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
           } else if (targetTable === 'tb_web_videos' || type === 'video' || type === 'videos') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_web_videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
+            await cleanupDeactivatedReferences({ type: 'video', recordId: targetRecordId });
           } else if (targetTable === 'tb_web_notifications' || type === 'web_notification' || type === 'web_notifications') {
             finalStatus = wantsInactiveDelete ? 'inactive' : 'deleted';
             await pool.execute(`UPDATE tb_web_notifications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [finalStatus, targetRecordId]);
@@ -4598,6 +4838,7 @@ class ContentController {
           } else if (targetTable === 'tb_web_testimonials') {
             finalStatus = 'deleted';
             await pool.execute(`UPDATE tb_web_testimonials SET status = 'deleted' WHERE id = ?`, [targetRecordId]);
+            await cleanupDeactivatedReferences({ type: 'testimonial', recordId: targetRecordId });
           } else if (targetTable === 'tb_web_contact') {
             finalStatus = 'deleted';
             await pool.execute(`DELETE FROM tb_web_contact WHERE id = ?`, [targetRecordId]);
@@ -5010,6 +5251,63 @@ class ContentController {
         return res.status(200).json({ success: true, pendingApproval: true, status: 'pending_approval', message: 'Commons color deletion submitted for approval' });
       }
       await pool.execute('DELETE FROM tb_pdt_commons_colors WHERE id = ?', [id]);
+      const deletedId = Number(id);
+      const deletedName = row?.name ? String(row.name).trim() : '';
+
+      const stripDeletedColorFromProducts = async (targetPool) => {
+        try {
+          const [pdtRows] = await targetPool.execute(
+            `SELECT id, default_colour, default_colour_id, colours, colour_ids FROM tb_pdt_products WHERE status != 'deleted'`
+          );
+          for (const pr of pdtRows) {
+            const idsArr = safeJsonParse(pr.colour_ids, []);
+            const namesArr = safeJsonParse(pr.colours, []);
+            const nextIds = Array.isArray(idsArr)
+              ? idsArr.map(Number).filter((n) => !isNaN(n) && n > 0 && n !== deletedId)
+              : [];
+            const nextNames = Array.isArray(namesArr)
+              ? namesArr.filter((c) => !deletedName || String(c || '').trim().toLowerCase() !== deletedName.toLowerCase())
+              : [];
+
+            let nextDefaultId = pr.default_colour_id ? Number(pr.default_colour_id) : null;
+            let nextDefault = pr.default_colour || null;
+            let changed =
+              nextIds.length !== (Array.isArray(idsArr) ? idsArr.length : 0) ||
+              nextNames.length !== (Array.isArray(namesArr) ? namesArr.length : 0);
+
+            if (nextDefaultId === deletedId || (deletedName && nextDefault && String(nextDefault).trim().toLowerCase() === deletedName.toLowerCase())) {
+              nextDefaultId = nextIds[0] || null;
+              nextDefault = nextNames[0] || null;
+              changed = true;
+            }
+
+            if (changed) {
+              const nextNamesStr = nextNames.length > 0 ? JSON.stringify(nextNames) : null;
+              const nextIdsStr = nextIds.length > 0 ? JSON.stringify(nextIds) : null;
+              await targetPool.execute(
+                `UPDATE tb_pdt_products SET default_colour = ?, default_colour_id = ?, colours = ?, colour_ids = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+                [nextDefault, nextDefaultId, nextNamesStr, nextIdsStr, pr.id]
+              );
+              await targetPool.execute(
+                `UPDATE tb_pdt_product_info SET default_colour = ?, colours = ? WHERE pdt_id = ?`,
+                [nextDefault, nextNamesStr, pr.id]
+              );
+            }
+          }
+        } catch (stripErr) {
+          console.warn('[ContentController.deleteCommonsColor] Strip product color warning:', stripErr.message);
+        }
+      };
+
+      await stripDeletedColorFromProducts(pool);
+      try {
+        const { prodPool } = require('../../resources/connection');
+        if (prodPool) {
+          await prodPool.execute('DELETE FROM tb_pdt_commons_colors WHERE id = ?', [id]).catch(() => {});
+          await stripDeletedColorFromProducts(prodPool);
+        }
+      } catch (_) {}
+
       return res.status(200).json({ success: true, message: 'Commons color deleted successfully' });
     } catch (error) {
       console.error('[ContentController.deleteCommonsColor] Error:', error);
@@ -5186,7 +5484,7 @@ class ContentController {
       const user = extractUserFromReq(req);
       const orgCode = req.query?.org_code || user?.org_code || req.user?.org_code || 'taiton';
       const [rows] = await pool.execute(
-        `SELECT DISTINCT department FROM tb_web_careers WHERE org_code = ? AND department IS NOT NULL AND TRIM(department) != '' ORDER BY department ASC`,
+        `SELECT DISTINCT department FROM tb_web_careers WHERE org_code = ? AND department IS NOT NULL AND TRIM(department) != '' AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY department ASC`,
         [orgCode]
       );
       const defaults = ['Sales', 'Engineering', 'Design', 'Operations', 'Marketing', 'HR'];
@@ -5204,7 +5502,7 @@ class ContentController {
       const user = extractUserFromReq(req);
       const orgCode = req.query?.org_code || user?.org_code || req.user?.org_code || 'taiton';
       const [rows] = await pool.execute(
-        `SELECT DISTINCT category FROM tb_web_catalogs WHERE org_code = ? AND category IS NOT NULL AND TRIM(category) != '' ORDER BY category ASC`,
+        `SELECT DISTINCT category FROM tb_web_catalogs WHERE org_code = ? AND category IS NOT NULL AND TRIM(category) != '' AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived') ORDER BY category ASC`,
         [orgCode]
       );
       const defaults = ['Catalogues', 'Brochures', 'Magazines', 'Social Media Creatives', 'Advertisement Posters', 'Technical Documents', 'Installation Guides'];
@@ -5220,6 +5518,12 @@ class ContentController {
 
 const contentController = new ContentController();
 contentController.evaluateApprovalRuleAndStatus = evaluateApprovalRuleAndStatus;
+contentController.cascadeDeactivateCategoryTree = cascadeDeactivateCategoryTree;
+contentController.cascadeDeactivateProductVariants = cascadeDeactivateProductVariants;
+contentController.cleanupDeactivatedReferences = cleanupDeactivatedReferences;
 
 module.exports = contentController;
 module.exports.evaluateApprovalRuleAndStatus = evaluateApprovalRuleAndStatus;
+module.exports.cascadeDeactivateCategoryTree = cascadeDeactivateCategoryTree;
+module.exports.cascadeDeactivateProductVariants = cascadeDeactivateProductVariants;
+module.exports.cleanupDeactivatedReferences = cleanupDeactivatedReferences;

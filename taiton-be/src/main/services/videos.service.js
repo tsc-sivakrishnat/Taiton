@@ -14,7 +14,8 @@ class VideosService {
              view, status, sort_order, content_version, created_by, created_by_name,
              created_at, updated_at
       FROM tb_web_videos
-      WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL) AND status != 'deleted'
+      WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
+        AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')
     `;
     const params = [cleanOrg, cleanOrg];
 
@@ -58,7 +59,7 @@ class VideosService {
       `SELECT DISTINCT sub_category FROM tb_web_videos
        WHERE (LOWER(org_code) = LOWER(?) OR ? IS NULL)
          AND sub_category IS NOT NULL AND TRIM(sub_category) != ''
-         AND status != 'deleted'
+         AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('deleted', 'inactive', 'archived')
        ORDER BY sub_category ASC`,
       [cleanOrg, cleanOrg]
     );
